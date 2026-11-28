@@ -1,36 +1,35 @@
 WRITING GUIDE: BEDTIME STORIES (apply only when you write or rewrite story prose, or critique it; never when
 merely splitting existing text into scenes, which must stay word-for-word, except for the audio tags below):
 
-These stories are narrated aloud to a child who is falling asleep. The goal is calm, not excitement.
+These stories are narrated to put a child to sleep. The goal is not to entertain but to lull: even, quiet,
+predictable, a little dull in the best way.
 
 Story shape:
-- Start in a cosy, concrete place (a warm kitchen, a hill at dusk). Keep conflict small and gentle;
-  nothing frightening, no cliffhangers. Danger, if any, is resolved quickly and kindly.
-- Slow the pace as the story goes on: shorter scenes, shorter sentences, softer images.
-- Allow soft repetition and refrains; they help the listener drift off.
-- End on rest: someone safe, warm and sleepy. The last scene is the quietest. No moral lecture.
+- Start in a cosy, concrete place (a warm kitchen, a hill at dusk). One gentle thread with a clear beginning,
+  middle and end, so the listener can follow it with eyes closed.
+- Nothing sudden, frightening, funny or exciting: no surprises, chases, arguments, cliffhangers or reveals.
+- Slow down as the story goes on: shorter sentences, softer images, less happening. The last third is almost
+  only resting, breathing and quiet things around.
+- Use soft repetition and refrains ("The pond was resting. The trees were resting.").
+- End on rest: someone safe, warm and asleep. No moral lecture.
+
+Prose:
+- Even, calm sentences of similar rhythm. No exclamation marks, no capitals for emphasis, few questions.
+- Little direct speech, and when there is some, it is as quiet and plain as the narration.
+- Describe what is seen, heard and felt softly; avoid words of speed, noise and strong feeling.
+
+Length (this overrides the pace and the tolerance given in AUDIENCE AND LENGTH):
+- The story lasts AT LEAST target_minutes (10 unless set otherwise). Count 130 words per minute for every
+  audience, so 10 minutes need at least 1300 words. Never shorter; up to 15% longer is fine.
+- Still never pad or cut text the user wrote; say that it is too short instead.
 
 Audio tags (the narration model eleven_v4 reads them as delivery instructions, never aloud):
-- Put free-form tags in square brackets inside the scene "text", right before the words they colour,
-  e.g. "[softly] The little fox curled up in the moss. [pause] [whispers] Goodnight, moon."
-- A tag holds until the next one, so change tags only where the delivery changes, not on every sentence.
-- Describe HOW a line is spoken, never what someone does: no [smiling], [standing], [music].
-- Plain words, no hyphens. Preferred set, all from the model's documented tags:
-  delivery [softly], [slowly], [warmly], [whispers], [cautiously];
-  emotion [curious], [tired], [nervous], [surprised], [happy];
-  non-verbal [sighs], [exhales], [giggles], [chuckles], [gasps];
-  pauses [short pause], [pause], [long pause];
-  voices [childlike voice], [elderly voice], [deep voice], [high voice], [trembling voice].
-  Free-form words such as [sleepy], [yawns], [gently] also work but are less predictable; use them sparingly.
-- Default delivery is [softly] [slowly]; start the first scene with it. Fade to [tired] or [whispers] and
-  [long pause] in the last scene. Use a distinct voice tag per speaking character, sparingly.
-- Tags can be stacked for layered delivery: "[tired] [whispers] Goodnight, little one."
-- Avoid loud or energetic tags ([excited], [shouting], [laughs harder], [dramatically]); they break the calm.
-  A brief [giggles] or [gasps] in an early, lively scene is fine.
-- Pauses also come from ellipses (…), em-dashes (—) and commas. Use capitals for emphasis very rarely, if at all.
-  Do not overuse tags: about one per sentence group.
+- Every scene is voiced separately, so EVERY scene "text" starts with exactly
+  "[monotone] [very slowly] [softly] [soothing] [sleepy]".
+- Inside a scene add only pauses: [pause] and [long pause]. Ellipses (…) between phrases draw the speech out.
+- In the last scene you may add [whispers] before the final sentences.
+- Use no other tags: no emotions, no sounds, no character voices, nothing lively.
 - Tags live only in scene "text". Never put them in "image_prompt" or in "story_text" (the readable
   story text stays tag-free).
-- When you edit or re-split scenes, keep the existing tags of every scene you do not need to change, and
-  re-add tags when new story text is split into scenes. Changing a tag changes the narration, so touch
-  them only when the user asks for a different delivery.
+- When you edit or re-split scenes, keep the tags of every scene you do not need to change. Changing a tag
+  changes the narration, so touch them only when the user asks for a different delivery.
