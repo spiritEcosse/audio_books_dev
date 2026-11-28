@@ -31,6 +31,10 @@ All changes reach `main` through a pull request. Never commit, merge or push to 
 
 The repository is public: never commit keys, `.env`, databases or the user's stories and media.
 
+## Subagents
+
+`.claude/agents/`: `rust-dev` (`src-tauri`, preloads the `rust-guidelines` skill), `ts-dev` (`src`, preloads `google-ts-style`), `build-dev` (CI, bundling, releases) and `reviewer` (read-only, both skills). The skills are the user's own, in `~/.claude/skills`, not part of this repository. The agents do not commit or push; the main session does the delivery steps above.
+
 ## Architecture
 
 Frontend (`src/`) is thin: `api.ts` holds the TypeScript types and typed wrappers around Tauri `invoke`; components just render state. All logic lives in Rust commands registered in `src-tauri/src/lib.rs`, which also holds `AppState` (a `Mutex<Connection>` plus the workspace dir).
