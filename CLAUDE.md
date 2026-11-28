@@ -11,6 +11,8 @@ A Tauri 2 desktop app (Rust backend + React 19/TypeScript/Vite frontend, pnpm) f
 - `pnpm install`
 - `pnpm tauri dev` — run the full app (Vite dev server + Rust backend). `pnpm dev` alone runs only the web frontend, where `invoke` calls will fail.
 - `pnpm build` — `tsc && vite build` (type-check + frontend bundle). 
+- `pnpm fix` applies every automatic fix (oxlint, clippy, `cargo fmt`); run it before a commit and read what it changed.
+- Once per clone: `git config core.hooksPath .githooks` (pre-commit checks format and lint, pre-push blocks `main`).
 - `pnpm lint` (oxlint) and `pnpm test` (vitest; `pnpm exec vitest run <file>` for one file).
 - `pnpm tauri build` — production bundle.
 - Rust: `cd src-tauri && cargo check` / `cargo build` / `cargo test` (`cargo test <name>` runs a single one) / `cargo fmt` / `cargo clippy --all-targets -- -D warnings`.

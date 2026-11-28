@@ -7,9 +7,48 @@ permissions:
   contents: read
 
 jobs:
+  # Fast: no compilation, so style errors show up first.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      # Version and components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: cargo fmt --check
+        working-directory: src-tauri
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+
   # macOS only: the app ships for macOS (bundled Upscayl binary, tools found through a login shell).
-  app:
-    name: Frontend and Rust
+  # clippy and the tests stay in one job: two would compile the dependencies twice.
+  rust:
+    name: Rust
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -19,7 +58,7 @@ jobs:
           version: 12.5.1
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version-file: .nvmrc
           cache: pnpm
       # Version and components come from rust-toolchain.toml.
       - run: rustup toolchain install
@@ -27,12 +66,8 @@ jobs:
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: pnpm test
       # Must run before cargo: Tauri embeds dist/ at compile time.
       - run: pnpm build
-      - run: cargo fmt --check
-        working-directory: src-tauri
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
       - run: cargo test --locked
@@ -50,7 +85,7 @@ jobs:
           version: 12.5.1
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version-file: .nvmrc
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
