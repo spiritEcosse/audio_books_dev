@@ -1,0 +1,4 @@
+# Pinned so that a new stable cannot fail `clippy -D warnings` without a code change. Raise on purpose.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

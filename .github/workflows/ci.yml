@@ -36,7 +36,8 @@ jobs:
         with:
           node-version: 26
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      # Version and components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
