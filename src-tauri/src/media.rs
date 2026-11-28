@@ -30,7 +30,9 @@ pub const PRICES_MEASURED_ON: &str = "2026-11-25";
 pub const FAIRY_TALE_PROFILE: &str = "fairy_tale";
 /// Ana-Rita2: young British female voice, good for book narration.
 pub const FAIRY_TALE_VOICE: &str = "wJqPPQ618aTW29mptyoc";
-/// Hannibal: audiobook narrator, used for every profile other than fairy tales.
+/// Valory B: slow, soft meditation voice that reads bedtime stories.
+pub const BEDTIME_VOICE: &str = "0v5LXbUitV9mxxBsQ7Od";
+/// Hannibal: audiobook narrator, used for every profile other than fairy tales and bedtime stories.
 pub const DEFAULT_VOICE: &str = "HLXBCncM2sIxwTmiIZg8";
 
 pub const MAX_REFERENCE_BYTES: usize = 10 * 1024 * 1024;
@@ -54,8 +56,20 @@ pub struct Voice {
     pub preview_url: &'static str,
 }
 
-/// English narrator voices offered in the picker (from `creative_list_voices`, 2026-11-25).
-pub const VOICES: [Voice; 22] = [
+/// English narrator voices offered in the picker (from `creative_list_voices`, 2026-11-25; the sleep voices 2026-11-28).
+pub const VOICES: [Voice; 24] = [
+    Voice {
+        id: BEDTIME_VOICE,
+        label: "Valory B – Calm Meditation Guide",
+        description: "Slow, gentle and soft British female voice for sleep stories, meditation and relaxation.",
+        preview_url: "https://storage.googleapis.com/eleven-public-prod/database/workspace/ed9b05e6324c457685490352e9a1ec90/voices/0v5LXbUitV9mxxBsQ7Od/PImcMu4ayETUAc9aebfx.mp3",
+    },
+    Voice {
+        id: "ZPrQ2I47gewiFOmXksok",
+        label: "Ruth - Soothing Meditation Guide & ASMR",
+        description: "Soft, slow and soothing female voice; warm, close delivery for sleep stories and relaxation.",
+        preview_url: "https://storage.googleapis.com/eleven-public-prod/database/workspace/a406896418f84cebba6603a069608149/voices/ZPrQ2I47gewiFOmXksok/RSKXRaWhzSCRW5J911hQ.mp3",
+    },
     Voice {
         id: FAIRY_TALE_VOICE,
         label: "Ana-Rita2",
@@ -292,7 +306,8 @@ pub fn is_known_voice(id: &str) -> bool {
 
 pub fn default_voice_for(profile: &str) -> &'static str {
     match profile {
-        FAIRY_TALE_PROFILE | crate::profiles::BEDTIME_PROFILE => FAIRY_TALE_VOICE,
+        FAIRY_TALE_PROFILE => FAIRY_TALE_VOICE,
+        crate::profiles::BEDTIME_PROFILE => BEDTIME_VOICE,
         _ => DEFAULT_VOICE,
     }
 }
@@ -855,6 +870,13 @@ mod tests {
         set_voice(&conn, story, "dPKFsZN0BnPRUfVI2DUW").unwrap();
         assert_eq!(voice_id(&conn, story).unwrap(), "dPKFsZN0BnPRUfVI2DUW");
         assert!(set_voice(&conn, story, "nope").is_err());
+    }
+
+    #[test]
+    fn bedtime_stories_default_to_the_sleep_voice() {
+        assert_eq!(default_voice_for(profiles::BEDTIME_PROFILE), BEDTIME_VOICE);
+        assert_eq!(default_voice_for(FAIRY_TALE_PROFILE), FAIRY_TALE_VOICE);
+        assert!(is_known_voice(BEDTIME_VOICE));
     }
 
     #[test]

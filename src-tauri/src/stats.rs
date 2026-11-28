@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::db::{Scene, Story, StorySettings};
+use crate::profiles::BEDTIME_PROFILE;
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct StoryStats {
@@ -10,6 +11,9 @@ pub struct StoryStats {
     /// True when measured on the scenes, false when there are none and the story text is used.
     pub from_scenes: bool,
 }
+
+/// Measured on the sleep voices with the bedtime delivery tags; the bedtime guide states the same number.
+const BEDTIME_WORDS_PER_MINUTE: f64 = 130.0;
 
 /// Slower narration for younger listeners.
 pub fn words_per_minute(age_group: &str) -> f64 {
@@ -53,7 +57,12 @@ pub fn estimate(story: &Story, scenes: &[Scene], settings: &StorySettings) -> St
     };
     let text = strip_audio_tags(&text);
     let words = text.split_whitespace().count();
-    let minutes = words as f64 / words_per_minute(&settings.age_group);
+    let pace = if settings.profile == BEDTIME_PROFILE {
+        BEDTIME_WORDS_PER_MINUTE
+    } else {
+        words_per_minute(&settings.age_group)
+    };
+    let minutes = words as f64 / pace;
     StoryStats {
         words,
         characters: text.chars().filter(|c| !c.is_whitespace()).count(),
@@ -116,6 +125,21 @@ mod tests {
         let young = estimate(&story(&text), &[], &settings("up_to_5")).estimated_minutes;
         let adult = estimate(&story(&text), &[], &settings("adult")).estimated_minutes;
         assert!(young > adult);
+    }
+
+    #[test]
+    fn bedtime_narration_is_counted_at_the_measured_pace_for_any_audience() {
+        let text = "слово ".repeat(1300);
+        for age in ["up_to_5", "adult"] {
+            let bedtime = StorySettings {
+                profile: "bedtime".into(),
+                ..settings(age)
+            };
+            assert_eq!(
+                estimate(&story(&text), &[], &bedtime).estimated_minutes,
+                10.0
+            );
+        }
     }
 
     #[test]

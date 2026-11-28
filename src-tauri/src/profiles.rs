@@ -122,6 +122,15 @@ mod tests {
     }
 
     #[test]
+    fn the_bedtime_guide_asks_for_a_flat_voice_and_no_lively_tags() {
+        let body = find(&temp_dir("bedtime"), BEDTIME_PROFILE).unwrap().body;
+        assert!(body.contains("[monotone] [very slowly] [softly] [soothing] [sleepy]"));
+        for lively in ["[giggles]", "[surprised]", "[happy]", "[childlike voice]"] {
+            assert!(!body.contains(lively), "{lively}");
+        }
+    }
+
+    #[test]
     fn oversized_custom_profile_is_skipped() {
         let dir = temp_dir("big");
         std::fs::write(
