@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type MediaInfo, type ModelsInfo, type ProfilesInfo, type Story, type StoryDetail, type StorySettings } from "./api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type MediaInfo, type ModelsInfo, type ProfilesInfo, type Scene, type Story, type StoryDetail, type StorySettings } from "./api";
 import { Chat } from "./Chat";
 import { Drawer } from "./Drawer";
 import { Modal } from "./Modal";
 import { ModelPicker } from "./ModelPicker";
 import { Revisions } from "./Revisions";
-import { SceneList, type SceneFocus } from "./SceneList";
+import { type Draft, type DraftStore, followScenes, remapMedia, sceneLockReason, withDraft } from "./sceneEdit";
+import { SceneList, type SceneChange, type SceneFocus } from "./SceneList";
 import { StoryForm } from "./StoryForm";
 import { StoryList } from "./StoryList";
 import { StorySettingsPanel } from "./StorySettingsPanel";
@@ -20,7 +21,15 @@ const QUEUE_POLL_MS = 3000;
 
 const GENERIC_BUSY: MediaBusy = { key: "media", label: "Выполняю…" };
 
+const NO_DRAFTS: ReadonlyMap<number, Draft> = new Map();
+
 const SPLIT_REQUEST = "Разбей историю на сцены";
+
+/** Media as read from the backend, with the scene list its positions refer to. */
+interface LoadedMedia {
+  readonly info: MediaInfo;
+  readonly scenes: readonly Scene[];
+}
 
 type Tab = "story" | "video" | "youtube";
 const TABS: readonly (readonly [Tab, string])[] = [
@@ -40,7 +49,11 @@ export default function App() {
   const [pendingText, setPendingText] = useState<string | null>(null);
   const [models, setModels] = useState<ModelsInfo | null>(null);
   const [profiles, setProfiles] = useState<ProfilesInfo | null>(null);
-  const [media, setMedia] = useState<MediaInfo | null>(null);
+  const [media, setMedia] = useState<LoadedMedia | null>(null);
+  const scenesRef = useRef<readonly Scene[]>([]);
+  const sceneOpRef = useRef(false);
+  const [sceneOpRunning, setSceneOpRunning] = useState(false);
+  const [draftStore, setDraftStore] = useState<DraftStore>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsOpened, setSettingsOpened] = useState(false);
@@ -113,28 +126,61 @@ export default function App() {
 
   const detailStoryId = detail?.story.id ?? null;
   useEffect(() => {
+    scenesRef.current = detail?.scenes ?? [];
+  }, [detail]);
+
+  // A read is tagged with the scene list it was asked for: if scenes move meanwhile, it is re-keyed on show.
+  const readMedia = useCallback(async (storyId: number) => {
+    const scenes = scenesRef.current;
+    setMedia({ info: await api.getMedia(storyId), scenes });
+  }, []);
+
+  useEffect(() => {
     if (detailStoryId === null) {
       setMedia(null);
       return;
     }
-    void run(async () => setMedia(await api.getMedia(detailStoryId)));
-  }, [detail, detailStoryId, run]);
+    void run(() => readMedia(detailStoryId));
+  }, [detail, detailStoryId, readMedia, run]);
 
   // Claude fulfils queued requests outside the app, so keep checking while any are pending.
-  const hasQueued = media?.assets.some((asset) => asset.status === "requested") ?? false;
+  const hasQueued = media?.info.assets.some((asset) => asset.status === "requested") ?? false;
   useEffect(() => {
     if (!hasQueued || detailStoryId === null) return;
     const timer = setInterval(() => {
-      api.getMedia(detailStoryId).then(setMedia).catch((err) => setError(errorMessage(err)));
+      readMedia(detailStoryId).catch((err) => setError(errorMessage(err)));
     }, QUEUE_POLL_MS);
     return () => clearInterval(timer);
-  }, [hasQueued, detailStoryId]);
+  }, [hasQueued, detailStoryId, readMedia]);
 
   const changeMedia: MediaChange = (action, busy = GENERIC_BUSY) => {
-    setMediaOps((ops) => [...ops, busy]);
-    void run(async () => setMedia(await action())).finally(() =>
-      setMediaOps((ops) => ops.filter((op) => op !== busy)),
-    );
+    // A copy, so that one of two identical operations finishing does not unlock the other.
+    const running = { ...busy };
+    setMediaOps((ops) => [...ops, running]);
+    // Scenes cannot be moved by hand meanwhile, and a chat reply is applied before the backend answers here.
+    void run(async () => {
+      const info = await action();
+      setMedia({ info, scenes: scenesRef.current });
+    }).finally(() => setMediaOps((ops) => ops.filter((op) => op !== running)));
+  };
+
+  const changeScenes: SceneChange = async (action) => {
+    if (sceneOpRef.current) return null;
+    sceneOpRef.current = true;
+    setSceneOpRunning(true);
+    setError(null);
+    try {
+      const result = await action();
+      // Another story may have been opened meanwhile.
+      setDetail((current) => (current?.story.id === result.detail.story.id ? result.detail : current));
+      return result;
+    } catch (err) {
+      setError(errorMessage(err));
+      return null;
+    } finally {
+      sceneOpRef.current = false;
+      setSceneOpRunning(false);
+    }
   };
 
   const create = (title: string, text: string) =>
@@ -149,6 +195,7 @@ export default function App() {
   const remove = (id: number) =>
     run(async () => {
       await api.deleteStory(id);
+      setDraftStore((current) => new Map([...current].filter(([storyId]) => storyId !== id)));
       if (selectedId === id) setSelectedId(null);
       await reloadStories();
     });
@@ -178,7 +225,31 @@ export default function App() {
   };
 
   const busy = pendingText !== null;
-  const storyMedia = detail && media?.story_id === detail.story.id ? media : null;
+  const storyMedia =
+    detail && media?.info.story_id === detail.story.id ? remapMedia(media.info, media.scenes, detail.scenes) : null;
+  const mediaLocked = busy || sceneOpRunning;
+  // Media operations address scenes by position, so scenes must not move while one runs.
+  const lockReason = sceneLockReason({
+    chatRunning: busy,
+    editRunning: sceneOpRunning,
+    mediaOpRunning: mediaOps.length > 0,
+    media: storyMedia,
+  });
+  const followed = detail ? followScenes(draftStore, detail.story.id, detail.scenes) : draftStore;
+  if (followed !== draftStore) setDraftStore(followed);
+  const setDraft = (sceneId: number, draft: Draft | null) => {
+    if (!detail) return;
+    const { story, scenes } = detail;
+    setDraftStore((current) => withDraft(current, story.id, scenes, sceneId, draft));
+  };
+  const revisions = detail && (
+    <Revisions
+      storyId={detail.story.id}
+      refreshKey={detail}
+      lockReason={lockReason}
+      onRestore={(id) => void changeScenes(async () => ({ detail: await api.restoreRevision(id) }))}
+    />
+  );
 
   return (
     <div className="app">
@@ -260,21 +331,20 @@ export default function App() {
                 media={storyMedia}
                 withMedia={withMedia}
                 focus={focus}
-                disabled={busy}
+                disabled={mediaLocked}
                 busy={mediaOps}
                 onMediaChange={changeMedia}
+                onSceneChange={changeScenes}
+                lockReason={lockReason}
+                drafts={followed.get(detail.story.id)?.drafts ?? NO_DRAFTS}
+                onDraft={setDraft}
                 footer={
                   <>
                     <details className="panel">
                       <summary>Текст истории</summary>
                       <p className="source-text">{detail.story.text}</p>
                     </details>
-                    <Revisions
-                      storyId={detail.story.id}
-                      refreshKey={detail}
-                      disabled={busy}
-                      onRestore={(id) => void applyDetail(() => api.restoreRevision(id))}
-                    />
+                    {revisions}
                   </>
                 }
                 empty={
@@ -295,6 +365,8 @@ export default function App() {
                     >
                       {busy ? "Claude разбивает на сцены…" : "Разбить на сцены"}
                     </button>
+                    {/* The way back after the last scene was deleted by hand. */}
+                    {revisions}
                   </div>
                 }
               />
@@ -305,7 +377,7 @@ export default function App() {
                   key={detail.story.id}
                   media={storyMedia}
                   scenes={detail.scenes}
-                  disabled={busy}
+                  disabled={mediaLocked}
                   busy={mediaOps}
                   onChange={changeMedia}
                   onOpenScene={openScene}

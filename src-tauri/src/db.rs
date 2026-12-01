@@ -66,8 +66,8 @@ CREATE TABLE IF NOT EXISTS story_media (
     image_model TEXT,
     voice_id    TEXT
 );
--- Keyed by scene position, not scene id: replace_scenes recreates every scene row and moves these along
--- with their scenes (scene_moves.rs). Positions below zero belong to removed scenes.
+-- Keyed by scene position, not scene id: replace_scenes recreates every scene row with a new id, so whatever
+-- changes the list moves these along with their scenes (scene_moves.rs). Positions below zero belong to removed scenes.
 -- 'source' is the scene text / image prompt the asset was requested for (staleness check).
 CREATE TABLE IF NOT EXISTS scene_assets (
     story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -198,6 +198,19 @@ pub struct NewScene {
     pub image_prompt: String,
 }
 
+/// A scene of a list that is about to be saved or was snapshotted in a revision.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct SceneEntry {
+    /// The id the scene keeps; `None` gets a new one. Revisions of older builds have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(flatten)]
+    pub scene: NewScene,
+}
+
+/// `pending_notes.kind` of the note that carries the current scenes; only the newest one is kept.
+const NOTE_KIND_SCENES: &str = "scenes";
+
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Adds a column to a table created by an older build (there is no migration framework).
@@ -230,6 +243,8 @@ pub fn init(conn: &Connection) -> Result<(), AppError> {
     ensure_column(conn, "scene_assets", "started_at", "TEXT")?;
     ensure_column(conn, "scene_assets", "session_id", "TEXT")?;
     ensure_column(conn, "scene_assets", "flow_id", "TEXT")?;
+    ensure_column(conn, "parked_scenes", "scene_id", "INTEGER")?;
+    ensure_column(conn, "pending_notes", "kind", "TEXT")?;
     Ok(())
 }
 
@@ -299,17 +314,43 @@ pub fn replace_scenes(
     story_id: i64,
     scenes: &[NewScene],
 ) -> Result<(), AppError> {
+    let entries: Vec<SceneEntry> = scenes
+        .iter()
+        .map(|scene| SceneEntry {
+            id: None,
+            scene: scene.clone(),
+        })
+        .collect();
     let tx = conn.transaction()?;
-    scene_moves::follow(&tx, story_id, scenes)?;
-    tx.execute("DELETE FROM scenes WHERE story_id = ?1", [story_id])?;
-    for (index, scene) in scenes.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO scenes (story_id, position, text, image_prompt) VALUES (?1, ?2, ?3, ?4)",
-            params![story_id, index as i64, scene.text, scene.image_prompt],
-        )?;
-    }
+    scene_moves::follow(&tx, story_id, &entries)?;
+    write_scenes(&tx, story_id, &entries)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Writes the scene rows in list order and returns their ids. The media is not touched: move it with `scene_moves`
+/// first, in the same transaction.
+pub fn write_scenes(
+    conn: &Connection,
+    story_id: i64,
+    scenes: &[SceneEntry],
+) -> Result<Vec<i64>, AppError> {
+    conn.execute("DELETE FROM scenes WHERE story_id = ?1", [story_id])?;
+    let mut ids = Vec::with_capacity(scenes.len());
+    for (index, entry) in scenes.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO scenes (id, story_id, position, text, image_prompt) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id,
+                story_id,
+                index as i64,
+                entry.scene.text,
+                entry.scene.image_prompt
+            ],
+        )?;
+        ids.push(conn.last_insert_rowid());
+    }
+    Ok(ids)
 }
 
 pub fn add_message(
@@ -402,12 +443,12 @@ pub fn add_revision(
     story_id: i64,
     kind: &str,
     payload: &str,
-) -> Result<(), AppError> {
+) -> Result<i64, AppError> {
     conn.execute(
         "INSERT INTO revisions (story_id, kind, payload) VALUES (?1, ?2, ?3)",
         params![story_id, kind, payload],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
@@ -443,6 +484,25 @@ pub fn add_note(conn: &Connection, story_id: i64, text: &str) -> Result<(), AppE
     conn.execute(
         "INSERT INTO pending_notes (story_id, text) VALUES (?1, ?2)",
         params![story_id, text],
+    )?;
+    Ok(())
+}
+
+/// Replaces the pending note about the scenes. A new row, not an update: a chat turn that is running deletes the
+/// ids it read, and the newer note must survive that.
+pub fn set_scenes_note(conn: &Connection, story_id: i64, text: &str) -> Result<(), AppError> {
+    delete_scenes_note(conn, story_id)?;
+    conn.execute(
+        "INSERT INTO pending_notes (story_id, text, kind) VALUES (?1, ?2, ?3)",
+        params![story_id, text, NOTE_KIND_SCENES],
+    )?;
+    Ok(())
+}
+
+pub fn delete_scenes_note(conn: &Connection, story_id: i64) -> Result<(), AppError> {
+    conn.execute(
+        "DELETE FROM pending_notes WHERE story_id = ?1 AND kind = ?2",
+        params![story_id, NOTE_KIND_SCENES],
     )?;
     Ok(())
 }
@@ -666,6 +726,28 @@ mod tests {
             .query_row("SELECT b FROM t", [], |row| row.get(0))
             .unwrap();
         assert_eq!(b, 2.5);
+    }
+
+    #[test]
+    fn init_upgrades_the_tables_of_an_older_build_and_keeps_their_rows() {
+        let conn = memory_db();
+        let story = create_story(&conn, "A", "t").unwrap();
+        add_note(&conn, story.id, "kept").unwrap();
+        conn.execute_batch(
+            "ALTER TABLE pending_notes DROP COLUMN kind;
+             ALTER TABLE parked_scenes DROP COLUMN scene_id;",
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+        set_scenes_note(&conn, story.id, "scenes").unwrap();
+
+        let notes: Vec<String> = list_notes(&conn, story.id)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        assert_eq!(notes, ["kept", "scenes"]);
     }
 
     #[test]

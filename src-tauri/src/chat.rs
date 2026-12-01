@@ -22,7 +22,8 @@ ALWAYS reply with ONLY one JSON object, no code fences, no text around it, with 
 itself, the COMPLETE new story text — the user must confirm it before it is saved). \
 You cannot touch files; the app applies \"scenes\" and, after confirmation, \"story_text\" for you. \
 The app may prepend <app_notes> to a user message to tell you what the user did outside the chat \
-(accepted or rejected a proposal, restored an older version); treat them as facts.";
+(accepted or rejected a proposal, restored an older version, edited the scenes by hand); treat them as facts. \
+A scene with empty fields is one the user added to fill in later: keep it unless they ask otherwise.";
 
 const AUDIENCE_GUIDE: &str = include_str!("../prompts/audience.md");
 

@@ -391,11 +391,7 @@ fn scene_source(
         .into_iter()
         .find(|scene| scene.position == position)
         .ok_or_else(|| AppError::new(format!("scene {position} not found")))?;
-    Ok(if kind == KIND_IMAGE {
-        scene.image_prompt
-    } else {
-        scene.text
-    })
+    Ok(source_of(&scene, kind).to_owned())
 }
 
 /// Queues (or re-queues) generation of one scene asset. An existing file stays visible until
@@ -421,6 +417,13 @@ pub fn request_asset(
         ));
     }
     let source = scene_source(conn, story_id, position, kind)?;
+    if source.trim().is_empty() {
+        return Err(AppError::new(if kind == KIND_IMAGE {
+            "this scene has no image prompt yet"
+        } else {
+            "this scene has no narration text yet"
+        }));
+    }
     let model = model_for(conn, story_id, kind)?;
     let voice = if kind == KIND_AUDIO {
         Some(voice_id(conn, story_id)?)
@@ -477,6 +480,35 @@ pub fn cancel_queue(conn: &Connection, story_id: i64) -> Result<(), AppError> {
     cancel_matching(conn, story_id, None, None)
 }
 
+/// What an asset of this kind is generated from.
+fn source_of<'a>(scene: &'a db::Scene, kind: &str) -> &'a str {
+    if kind == KIND_IMAGE {
+        &scene.image_prompt
+    } else {
+        &scene.text
+    }
+}
+
+/// Takes back the queued requests that no longer match their scene: its text or prompt has been edited or emptied
+/// since, so generating them would pay for something else. Generation already running is left alone.
+pub fn cancel_outdated_requests(conn: &Connection, story_id: i64) -> Result<(), AppError> {
+    for scene in db::list_scenes(conn, story_id)? {
+        for kind in KINDS {
+            let current = source_of(&scene, kind);
+            let changed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM scene_assets WHERE story_id = ?1 AND position = ?2 AND kind = ?3
+                               AND status = 'requested' AND source <> ?4)",
+                params![story_id, scene.position, kind, current],
+                |row| row.get(0),
+            )?;
+            if changed || current.trim().is_empty() {
+                cancel_request(conn, story_id, scene.position, kind)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Queues every asset that is neither ready-and-current nor already queued. Returns how many.
 pub fn request_missing(conn: &Connection, story_id: i64) -> Result<usize, AppError> {
     let assets = list_assets(conn, story_id)?;
@@ -489,7 +521,7 @@ pub fn request_missing(conn: &Connection, story_id: i64) -> Result<usize, AppErr
                     && (asset.status == STATUS_REQUESTED
                         || (asset.status == STATUS_READY && !asset.stale))
             });
-            if !covered {
+            if !covered && !source_of(&scene, kind).trim().is_empty() {
                 request_asset(conn, story_id, scene.position, kind)?;
                 queued += 1;
             }

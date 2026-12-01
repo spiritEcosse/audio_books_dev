@@ -26,6 +26,11 @@ export function findAsset(media: MediaInfo, position: number, kind: AssetKind): 
   return media.assets.find((asset) => asset.position === position && asset.kind === kind);
 }
 
+/** Whether there is anything to generate from: an image needs a prompt, narration needs text. */
+export function hasSource(scene: Scene, kind: AssetKind): boolean {
+  return (kind === "image" ? scene.image_prompt : scene.text).trim() !== "";
+}
+
 /** Estimated credits for generating one asset of a scene with the currently selected models. */
 export function sceneCredits(media: MediaInfo, scene: Scene, kind: AssetKind): number {
   if (kind === "image") {
@@ -70,7 +75,7 @@ export function summarize(media: MediaInfo, scenes: readonly Scene[]): MediaSumm
             queuedExact: acc.queuedExact && asset.estimate_credits !== null,
           };
         }
-        if (needsGeneration(asset)) return { ...acc, missing: add(acc.missing, credits) };
+        if (needsGeneration(asset) && hasSource(scene, kind)) return { ...acc, missing: add(acc.missing, credits) };
         return acc;
       }, summary),
     { missing: { items: 0, credits: 0 }, queued: { items: 0, credits: 0 }, queuedExact: true },

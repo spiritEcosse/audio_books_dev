@@ -1,16 +1,23 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type AssetKind, type MediaInfo, type Scene } from "./api";
+import { api, type AssetKind, type MediaInfo, type Scene, type StoryDetail } from "./api";
 import { BusyButton } from "./BusyButton";
-import { type MediaBusy, type MediaChange, formatCredits } from "./mediaCost";
+import { type MediaBusy, type MediaChange, formatCredits, rowLocked } from "./mediaCost";
 import { type RangeMode, allCost, queueAll, queueRange, rangeBounds, rangeCost } from "./rangeRun";
 import { MediaToolbar } from "./MediaToolbar";
-import { SceneCard } from "./SceneCard";
+import { SceneCard, type DropSide } from "./SceneCard";
+import { type Draft, type Drafts, draftChanged, dropIndex, orphanedDrafts, sceneListKey, startDraft } from "./sceneEdit";
+import { OrphanedDrafts } from "./SceneEditor";
 import { NONE_OPEN, type Opened, isOpen, toggleCard } from "./sceneCards";
 
 /** A request to open one scene, from outside the list. */
 export interface SceneFocus {
   readonly id: number;
 }
+
+/** Runs a hand edit of the scenes and shows its result. null: it failed, or another one was still running. */
+export type SceneChange = <R extends { readonly detail: StoryDetail }>(
+  action: () => Promise<R>,
+) => Promise<R | null>;
 
 interface Props {
   /** With the "Сцены" switch on, the cards show images and narration. */
@@ -26,6 +33,21 @@ interface Props {
   disabled: boolean;
   busy: readonly MediaBusy[];
   onMediaChange: MediaChange;
+  onSceneChange: SceneChange;
+  /** Why the list cannot be changed right now; null when it can. */
+  lockReason: string | null;
+  /** Unsaved typing by scene id, kept by the owner so that it survives a switch of stories. */
+  drafts: Drafts;
+  /** null drops the draft. */
+  onDraft: (sceneId: number, draft: Draft | null) => void;
+}
+
+/** The deletion that can still be undone. */
+interface Undo {
+  readonly revisionId: number;
+  readonly number: number;
+  /** The scene list right after the deletion: any later change withdraws the offer. */
+  readonly listKey: string;
 }
 
 const RANGE_KEY = "range";
@@ -60,9 +82,26 @@ function reveal(list: HTMLElement, id: number): () => void {
 }
 
 export function SceneList(props: Props) {
-  const { storyId, scenes, media, disabled, busy, onMediaChange, withMedia, focus } = props;
+  const { storyId, scenes, media, disabled, busy, onMediaChange, withMedia, focus, drafts, lockReason } = props;
+  const setDraft = props.onDraft;
+  const scenesLocked = lockReason !== null;
   const [showTags, setShowTags] = useState(true);
   const [plan, setPlan] = useState<RunPlan | null>(null);
+  const [undo, setUndo] = useState<Undo | null>(null);
+  const listKey = sceneListKey(scenes);
+  const [shownListKey, setShownListKey] = useState(listKey);
+  if (shownListKey !== listKey) {
+    setShownListKey(listKey);
+    // A priced run and an offered undo belong to the list they were made for.
+    setPlan(null);
+    setUndo((current) => (current?.listKey === listKey ? current : null));
+  }
+  /** The scene whose editor is to take the keyboard. */
+  const [typingIn, setTypingIn] = useState<number | null>(null);
+  /** The card whose handle keeps the keyboard after it has moved. */
+  const [moved, setMoved] = useState<SceneFocus | null>(null);
+  const [dragged, setDragged] = useState<number | null>(null);
+  const [drop, setDrop] = useState<{ readonly id: number; readonly side: DropSide } | null>(null);
   const startRange = (kind: AssetKind, mode: RangeMode, position: number) => {
     if (!media) return;
     const { from, to } = rangeBounds(scenes, mode, position);
@@ -117,7 +156,93 @@ export function SceneList(props: Props) {
     setOpened(next);
     if (!next.all && next.ids.has(id)) setRevealed({ id });
   };
-  if (scenes.length === 0) return props.empty;
+  useEffect(() => {
+    if (!moved) return;
+    listRef.current?.querySelector<HTMLElement>(`[data-scene="${moved.id}"] .drag-handle`)?.focus();
+  }, [moved]);
+
+  const edit = (scene: Scene) => {
+    setDraft(scene.id, startDraft(scene));
+    setTypingIn(scene.id);
+  };
+  const save = async (scene: Scene) => {
+    const draft = drafts.get(scene.id);
+    if (!draft) return;
+    if (draftChanged(draft, scene)) {
+      const saved = await props.onSceneChange(async () => ({
+        detail: await api.updateScene(storyId, scene.id, draft.text, draft.imagePrompt),
+      }));
+      if (!saved) return;
+    }
+    setDraft(scene.id, null);
+  };
+  const insertAfter = async (scene: Scene) => {
+    const result = await props.onSceneChange(() => api.insertScene(storyId, scene.id));
+    const added = result?.detail.scenes.find((s) => s.id === result.scene_id);
+    if (!added) return;
+    // With everything expanded the new card is open already.
+    setOpened((current) => (current.all ? current : { all: false, ids: new Set([added.id]) }));
+    setRevealed({ id: added.id });
+    edit(added);
+  };
+  const remove = async (scene: Scene) => {
+    const result = await props.onSceneChange(() => api.deleteScene(storyId, scene.id));
+    if (!result) return;
+    setUndo({
+      revisionId: result.revision_id,
+      number: scene.position + 1,
+      listKey: sceneListKey(result.detail.scenes),
+    });
+  };
+  const restore = (revisionId: number) =>
+    void props.onSceneChange(async () => ({ detail: await api.restoreRevision(revisionId) }));
+  const move = async (id: number, to: number) => {
+    const result = await props.onSceneChange(async () => ({ detail: await api.moveScene(storyId, id, to) }));
+    if (result) setMoved({ id });
+  };
+  const endDrag = () => {
+    setDragged(null);
+    setDrop(null);
+  };
+  // Drops where the line is shown, which may be in the gap between two cards.
+  const dropCard = () => {
+    const from = scenes.findIndex((scene) => scene.id === dragged);
+    const over = scenes.findIndex((scene) => scene.id === drop?.id);
+    endDrag();
+    if (dragged === null || from < 0 || over < 0 || scenesLocked) return;
+    const to = dropIndex(from, over, drop?.side === "after");
+    if (to !== from) void move(dragged, to);
+  };
+
+  const undoBar = undo && (
+    <div className="bar notice" role="status">
+      <span>Сцена {undo.number} удалена. Её картинка и озвучка сохранены.</span>
+      <span className="spacer" />
+      <button
+        type="button"
+        disabled={scenesLocked}
+        title={lockReason ?? undefined}
+        onClick={() => restore(undo.revisionId)}
+      >
+        Вернуть
+      </button>
+      <button type="button" className="secondary" onClick={() => setUndo(null)}>
+        Скрыть
+      </button>
+    </div>
+  );
+  const orphans = (
+    <OrphanedDrafts drafts={orphanedDrafts(drafts, scenes)} onDiscard={(id) => setDraft(id, null)} />
+  );
+  if (scenes.length === 0) {
+    return (
+      <>
+        {undoBar}
+        {orphans}
+        {props.empty}
+      </>
+    );
+  }
   const shownMedia = withMedia ? media : null;
   return (
     <>
@@ -134,6 +259,8 @@ export function SceneList(props: Props) {
           onChange={onMediaChange}
         />
       )}
+      {undoBar}
+      {orphans}
       {withMedia && plan && planCost && planCost.count > 0 && (
         <div className="bar notice" role="status">
           <span>
@@ -157,8 +284,19 @@ export function SceneList(props: Props) {
           {opened.all ? "Свернуть всё" : "Развернуть всё"}
         </button>
       </div>
-      <ol className="cards" ref={listRef}>
-        {scenes.map((scene) => (
+      <ol
+        className="cards"
+        ref={listRef}
+        onDragOver={(event) => {
+          if (dragged !== null) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          if (dragged === null) return;
+          event.preventDefault();
+          dropCard();
+        }}
+      >
+        {scenes.map((scene, index) => (
           <SceneCard
             key={scene.id}
             storyId={storyId}
@@ -172,6 +310,30 @@ export function SceneList(props: Props) {
             onToggle={() => toggle(scene.id)}
             onMediaChange={onMediaChange}
             onRange={startRange}
+            index={index}
+            count={scenes.length}
+            lockReason={lockReason}
+            // Saving moves nothing, so only work on this very scene or on all of them holds it back.
+            saveLocked={
+              disabled ||
+              rowLocked(busy, `image:${scene.position}`) ||
+              rowLocked(busy, `audio:${scene.position}`)
+            }
+            draft={drafts.get(scene.id)}
+            typeNow={typingIn === scene.id}
+            onTyping={() => setTypingIn(null)}
+            onEdit={() => edit(scene)}
+            onDraft={(draft) => setDraft(scene.id, draft)}
+            onSave={() => void save(scene)}
+            onInsert={() => void insertAfter(scene)}
+            onDelete={() => void remove(scene)}
+            onMove={(to) => void move(scene.id, to)}
+            dragged={dragged === scene.id}
+            dragging={dragged !== null}
+            dropSide={drop?.id === scene.id ? drop.side : null}
+            onDragStart={() => setDragged(scene.id)}
+            onDragOverCard={(side) => setDrop({ id: scene.id, side })}
+            onDragEnd={endDrag}
           />
         ))}
         {!withMedia && <li className="list-footer">{props.footer}</li>}

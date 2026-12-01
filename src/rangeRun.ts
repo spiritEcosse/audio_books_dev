@@ -1,5 +1,5 @@
 import { api, type AssetKind, type MediaInfo, type Scene, type SceneAsset } from "./api";
-import { findAsset, formatCredits, sceneCredits } from "./mediaCost";
+import { findAsset, formatCredits, hasSource, sceneCredits } from "./mediaCost";
 
 export type RangeMode = "from" | "till";
 
@@ -52,7 +52,7 @@ export function rangeCost(
     .reduce<RangeCost>(
       (total, scene) => {
         const asset = findAsset(media, scene.position, kind);
-        if (!wantsRun(asset)) return total;
+        if (!hasSource(scene, kind) || !wantsRun(asset)) return total;
         const exact = asset?.status === "requested" && !asset.stale && asset.estimate_credits != null;
         return {
           count: total.count + 1,
@@ -110,7 +110,7 @@ export async function queueRange(
 ): Promise<MediaInfo> {
   let latest = media;
   for (const scene of scenes) {
-    if (scene.position < from || scene.position > to) continue;
+    if (scene.position < from || scene.position > to || !hasSource(scene, kind)) continue;
     if (wantsRequest(findAsset(latest, scene.position, kind))) {
       latest = await api.requestAsset(storyId, scene.position, kind);
     }
