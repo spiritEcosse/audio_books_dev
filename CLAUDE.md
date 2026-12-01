@@ -37,6 +37,12 @@ The repository is public: never commit keys, `.env`, databases or the user's sto
 
 `.claude/agents/`: `rust-dev` (`src-tauri`, preloads the `rust-guidelines` skill), `ts-dev` (`src`, preloads `google-ts-style`), `build-dev` (CI, bundling, releases) and `reviewer` (read-only, both skills). The skills are the user's own, in `~/.claude/skills`, not part of this repository. The agents do not commit or push; the main session does the delivery steps above.
 
+Rule for every issue (standing permission to start these agents):
+
+- The code is written by the agent that owns the area, not by the main session: `rust-dev` for `src-tauri`, `ts-dev` for `src`, `build-dev` for CI, bundling and releases. A change that spans backend and frontend uses both, with the command names and types between them fixed in the task first.
+- Before the PR is opened, `reviewer` reviews the whole diff. Its findings go back to the owning agent; auto-merge is enabled only after the real ones are fixed or reported to the user.
+- The main session plans, runs the checks of step 3 and does the delivery.
+
 ## Architecture
 
 Frontend (`src/`) is thin: `api.ts` holds the TypeScript types and typed wrappers around Tauri `invoke`; components just render state. One dark theme (colour variables at the top of `App.css`): stories and chat in side drawers (closed by default), a header with the story settings chip, the «Сцены» switch and the tabs История / Видео / YouTube; tab pages, drawers and dialogs are hidden rather than unmounted so running work and drafts survive. Scene cards start closed (`SceneCard.tsx`; open state and readiness rules in `sceneCards.ts`). All logic lives in Rust commands registered in `src-tauri/src/lib.rs`, which also holds `AppState` (a `Mutex<Connection>` plus the workspace dir).
