@@ -376,6 +376,21 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_re_request_can_be_taken_back_after_its_scene_moved() {
+        let (mut conn, story) = setup();
+        media::request_asset(&conn, story, 1, KIND_IMAGE).unwrap();
+
+        set(&mut conn, story, &["a", "c"]);
+        set(&mut conn, story, &["new", "b", "a", "c"]);
+        media::cancel_queue(&conn, story).unwrap();
+
+        assert_eq!(
+            pictures(&conn, story),
+            [fresh(1, "b"), fresh(2, "a"), fresh(3, "c")]
+        );
+    }
+
+    #[test]
     fn references_and_character_switches_move_too() {
         let (mut conn, story) = setup();
         media::set_reference(&conn, story, 1, "/r/owl.png").unwrap();

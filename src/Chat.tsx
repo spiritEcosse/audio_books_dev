@@ -22,7 +22,7 @@ export function Chat({ messages, pendingText, busy, onSend, onAccept, onReject }
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, pendingText]);
+  }, [messages.length, pendingText, busy]);
 
   async function submit() {
     const text = draft.trim();
@@ -42,7 +42,7 @@ export function Chat({ messages, pendingText, busy, onSend, onAccept, onReject }
     <section className="chat" aria-label="Чат с Claude">
       <h2>Чат с Claude</h2>
       <div className="chat-log">
-        {messages.length === 0 && !pendingText && (
+        {messages.length === 0 && !busy && (
           <p className="muted">
             Напишите Claude, например: «Разбей историю на сцены» или «Сделай третью сцену короче».
           </p>
@@ -73,13 +73,11 @@ export function Chat({ messages, pendingText, busy, onSend, onAccept, onReject }
           </div>
         ))}
         {pendingText && (
-          <>
-            <div className="bubble user">
-              <p>{pendingText}</p>
-            </div>
-            <div className="bubble assistant typing">Claude думает…</div>
-          </>
+          <div className="bubble user">
+            <p>{pendingText}</p>
+          </div>
         )}
+        {busy && <div className="bubble assistant typing">Claude думает…</div>}
         <div ref={endRef} />
       </div>
       <div className="chat-input">

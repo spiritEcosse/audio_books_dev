@@ -339,6 +339,28 @@ pub fn set_voice(conn: &Connection, story_id: i64, voice_id: &str) -> Result<(),
          ON CONFLICT(story_id) DO UPDATE SET voice_id = excluded.voice_id",
         params![story_id, voice_id],
     )?;
+    retarget_queued(conn, story_id)
+}
+
+/// Moves the queued requests of a story to its current image model and voice and drops the prices measured for the
+/// old ones. Call after anything that changes either selection. Started (paid) generations are left alone.
+pub fn retarget_queued(conn: &Connection, story_id: i64) -> Result<(), AppError> {
+    let not_started =
+        "status = 'requested' AND started_at IS NULL AND session_id IS NULL AND story_id = ?1";
+    conn.execute(
+        &format!(
+            "UPDATE scene_assets SET model_id = ?2, estimate_credits = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE {not_started} AND kind = 'image' AND model_id <> ?2"
+        ),
+        params![story_id, image_model(conn, story_id)?],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE scene_assets SET voice_id = ?2, estimate_credits = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE {not_started} AND kind = 'audio' AND voice_id IS NOT ?2"
+        ),
+        params![story_id, voice_id(conn, story_id)?],
+    )?;
     Ok(())
 }
 
@@ -370,7 +392,7 @@ pub fn set_image_model(conn: &Connection, story_id: i64, model_id: &str) -> Resu
          ON CONFLICT(story_id) DO UPDATE SET image_model = excluded.image_model",
         params![story_id, model_id],
     )?;
-    Ok(())
+    retarget_queued(conn, story_id)
 }
 
 fn model_for(conn: &Connection, story_id: i64, kind: &str) -> Result<String, AppError> {
@@ -394,8 +416,23 @@ fn scene_source(
     Ok(source_of(&scene, kind).to_owned())
 }
 
+/// `retarget_queued` for every story with a request not started yet. Run at startup.
+pub fn retarget_all_queued(conn: &Connection) -> Result<(), AppError> {
+    let stories: Vec<i64> = conn
+        .prepare(
+            "SELECT DISTINCT story_id FROM scene_assets WHERE status = 'requested' AND started_at IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for story_id in stories {
+        retarget_queued(conn, story_id)?;
+    }
+    Ok(())
+}
+
 /// Queues (or re-queues) generation of one scene asset. An existing file stays visible until
-/// the new one replaces it.
+/// the new one replaces it, and what it was made from is kept in the `file_*` columns, so that taking the request
+/// back restores it.
 pub fn request_asset(
     conn: &Connection,
     story_id: i64,
@@ -434,6 +471,10 @@ pub fn request_asset(
         "INSERT INTO scene_assets (story_id, position, kind, status, source, model_id, voice_id)
          VALUES (?1, ?2, ?3, 'requested', ?4, ?5, ?6)
          ON CONFLICT(story_id, position, kind) DO UPDATE SET
+             -- Only a ready row describes its file; otherwise what an earlier request saved still holds.
+             file_source = CASE status WHEN 'ready' THEN source ELSE file_source END,
+             file_model_id = CASE status WHEN 'ready' THEN model_id ELSE file_model_id END,
+             file_voice_id = CASE status WHEN 'ready' THEN voice_id ELSE file_voice_id END,
              status = 'requested', source = excluded.source, model_id = excluded.model_id,
              voice_id = excluded.voice_id, estimate_credits = NULL, started_at = NULL, error = NULL, updated_at = CURRENT_TIMESTAMP",
         params![story_id, position, kind, source, model, voice],
@@ -450,11 +491,15 @@ fn cancel_matching(
     let scope = "story_id = ?1 AND (?2 IS NULL OR position = ?2) AND (?3 IS NULL OR kind = ?3)
                  AND status = 'requested' AND started_at IS NULL";
     let args = params![story_id, position, kind];
-    // The request replaced a ready file: keep the file, but its source is unknown, so it reads as outdated.
+    // The request replaced a ready file: the row describes that file again. A request queued by an older build
+    // saved nothing about it, so its source is unknown and it reads as outdated.
     conn.execute(
         &format!(
-            "UPDATE scene_assets SET status = 'ready', source = '', estimate_credits = NULL,
-                  updated_at = CURRENT_TIMESTAMP WHERE {scope} AND file_path IS NOT NULL"
+            "UPDATE scene_assets SET status = 'ready', source = COALESCE(file_source, ''),
+                  model_id = COALESCE(file_model_id, model_id),
+                  voice_id = CASE WHEN file_source IS NULL THEN voice_id ELSE file_voice_id END,
+                  estimate_credits = NULL, error = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE {scope} AND file_path IS NOT NULL"
         ),
         args,
     )?;
@@ -531,7 +576,8 @@ pub fn request_missing(conn: &Connection, story_id: i64) -> Result<usize, AppErr
 }
 
 /// The text each finished narration was generated from, by scene position. A scene edited since keeps the voiced
-/// text here; an unknown one (stored empty) is left out.
+/// text here; an unknown one (stored empty) is left out. So is a narration whose re-generation is queued or failed:
+/// it does not count as finished, and the export refuses such a scene before it needs the text.
 pub fn voiced_texts(conn: &Connection, story_id: i64) -> Result<HashMap<i64, String>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT position, source FROM scene_assets
@@ -706,27 +752,244 @@ mod tests {
         assert!(list_assets(&conn, story).unwrap().is_empty());
     }
 
-    #[test]
-    fn cancelling_a_re_request_keeps_the_old_file_marked_outdated() {
-        let (conn, story) = setup();
-        request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+    const OTHER_VOICE: &str = "dPKFsZN0BnPRUfVI2DUW";
+
+    /// Queues the asset and finishes it with this file.
+    fn finish(conn: &Connection, story: i64, position: i64, kind: &str, path: &str) {
+        request_asset(conn, story, position, kind).unwrap();
         conn.execute(
-            "UPDATE scene_assets SET status = 'ready', file_path = '/a.mp3'",
-            [],
+            "UPDATE scene_assets SET status = 'ready', file_path = ?3 WHERE position = ?1 AND kind = ?2",
+            params![position, kind, path],
         )
         .unwrap();
+    }
+
+    fn only_asset(conn: &Connection, story: i64) -> SceneAsset {
+        let mut assets = list_assets(conn, story).unwrap();
+        assert_eq!(assets.len(), 1);
+        assets.remove(0)
+    }
+
+    fn state_of(asset: &SceneAsset) -> (&str, Option<&str>, bool) {
+        (&asset.status, asset.file_path.as_deref(), asset.stale)
+    }
+
+    fn set_text(conn: &Connection, text: &str) {
+        conn.execute("UPDATE scenes SET text = ?1 WHERE position = 0", [text])
+            .unwrap();
+    }
+
+    #[test]
+    fn taking_a_re_request_back_restores_what_the_file_was_made_from() {
+        for cancel in [
+            |conn: &Connection, story| cancel_request(conn, story, 0, KIND_AUDIO),
+            cancel_queue,
+        ] {
+            let (conn, story) = setup();
+            finish(&conn, story, 0, KIND_AUDIO, "/a.mp3");
+            let made = only_asset(&conn, story);
+            set_voice(&conn, story, OTHER_VOICE).unwrap();
+            request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+            request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+            assert!(voiced_texts(&conn, story).unwrap().is_empty());
+
+            cancel(&conn, story).unwrap();
+
+            assert_eq!(only_asset(&conn, story), made);
+            assert_eq!(voiced_texts(&conn, story).unwrap()[&0], "one");
+        }
+    }
+
+    #[test]
+    fn a_restored_file_is_outdated_only_while_the_scene_differs_from_it() {
+        let (conn, story) = setup();
+        finish(&conn, story, 0, KIND_AUDIO, "/a.mp3");
+        set_text(&conn, "edited");
         request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
 
         cancel_request(&conn, story, 0, KIND_AUDIO).unwrap();
-
-        let asset = &list_assets(&conn, story).unwrap()[0];
         assert_eq!(
-            (
-                asset.status.as_str(),
-                asset.file_path.as_deref(),
-                asset.stale
-            ),
+            state_of(&only_asset(&conn, story)),
             ("ready", Some("/a.mp3"), true)
+        );
+        assert_eq!(voiced_texts(&conn, story).unwrap()[&0], "one");
+
+        set_text(&conn, "one");
+        assert!(!only_asset(&conn, story).stale);
+    }
+
+    #[test]
+    fn a_request_outdated_by_an_edit_restores_the_file() {
+        let (conn, story) = setup();
+        finish(&conn, story, 0, KIND_AUDIO, "/a.mp3");
+        set_text(&conn, "edited");
+        request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+        set_text(&conn, "one");
+
+        cancel_outdated_requests(&conn, story).unwrap();
+
+        assert_eq!(
+            state_of(&only_asset(&conn, story)),
+            ("ready", Some("/a.mp3"), false)
+        );
+    }
+
+    #[test]
+    fn a_failed_or_abandoned_re_generation_does_not_forget_the_file() {
+        for abandoned in [false, true] {
+            let (conn, story) = setup();
+            finish(&conn, story, 0, KIND_AUDIO, "/a.mp3");
+            set_text(&conn, "edited");
+            request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+            crate::media_queue::mark_started(&conn, story, KIND_AUDIO, &[0]).unwrap();
+            if abandoned {
+                crate::collect::abandon(&conn, story, 0, KIND_AUDIO).unwrap();
+            } else {
+                crate::media_queue::fail_started(&conn, story, KIND_AUDIO, &[0], "boom").unwrap();
+            }
+            request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+
+            cancel_request(&conn, story, 0, KIND_AUDIO).unwrap();
+
+            let asset = only_asset(&conn, story);
+            assert_eq!(state_of(&asset), ("ready", Some("/a.mp3"), true));
+            assert_eq!(asset.error, None);
+            assert_eq!(voiced_texts(&conn, story).unwrap()[&0], "one");
+        }
+    }
+
+    #[test]
+    fn a_request_queued_by_an_older_build_leaves_the_file_outdated() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let story = db::create_story(&conn, "t", "body").unwrap().id;
+        conn.execute(
+            "INSERT INTO scenes (story_id, position, text, image_prompt) VALUES (?1, 0, 'one', 'fox')",
+            [story],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scene_assets (story_id, position, kind, status, file_path, source, model_id, voice_id)
+             VALUES (?1, 0, 'audio', 'requested', '/a.mp3', 'one', 'm', 'v')",
+            [story],
+        )
+        .unwrap();
+
+        cancel_request(&conn, story, 0, KIND_AUDIO).unwrap();
+
+        let asset = only_asset(&conn, story);
+        assert_eq!(state_of(&asset), ("ready", Some("/a.mp3"), true));
+        assert_eq!(asset.voice_id.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn a_new_voice_or_model_moves_only_the_requests_not_started_yet() {
+        let (conn, story) = setup();
+        for position in 0..2 {
+            for kind in KINDS {
+                request_asset(&conn, story, position, kind).unwrap();
+            }
+        }
+        conn.execute("UPDATE scene_assets SET estimate_credits = 5", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE scene_assets SET started_at = CURRENT_TIMESTAMP WHERE position = 1",
+            [],
+        )
+        .unwrap();
+        let old_voice = voice_id(&conn, story).unwrap();
+        let rows = |conn: &Connection| -> Vec<(i64, String, String, Option<f64>)> {
+            list_assets(conn, story)
+                .unwrap()
+                .into_iter()
+                .map(|a| {
+                    let selection = a.voice_id.unwrap_or(a.model_id);
+                    (a.position, a.kind, selection, a.estimate_credits)
+                })
+                .collect()
+        };
+        let row = |position, kind: &str, selection: &str, price| {
+            (position, kind.to_owned(), selection.to_owned(), price)
+        };
+
+        set_voice(&conn, story, OTHER_VOICE).unwrap();
+        assert_eq!(
+            rows(&conn),
+            [
+                row(0, KIND_AUDIO, OTHER_VOICE, None),
+                row(0, KIND_IMAGE, DEFAULT_IMAGE_MODEL, Some(5.0)),
+                row(1, KIND_AUDIO, &old_voice, Some(5.0)),
+                row(1, KIND_IMAGE, DEFAULT_IMAGE_MODEL, Some(5.0)),
+            ]
+        );
+
+        set_image_model(&conn, story, "flux-2-pro").unwrap();
+        assert_eq!(
+            rows(&conn)[1],
+            row(0, KIND_IMAGE, "flux-2-pro", None),
+            "the queued image follows the model"
+        );
+        assert_eq!(
+            rows(&conn)[3],
+            row(1, KIND_IMAGE, DEFAULT_IMAGE_MODEL, Some(5.0))
+        );
+    }
+
+    #[test]
+    fn startup_moves_mismatched_requests_of_every_story_to_its_selection() {
+        let (mut conn, chosen) = setup();
+        let custom = db::create_story(&conn, "u", "body").unwrap().id;
+        let scene = NewScene {
+            text: "one".into(),
+            image_prompt: "fox".into(),
+        };
+        db::replace_scenes(&mut conn, custom, &[scene]).unwrap();
+        let settings = db::get_story_settings(&conn, custom, profiles::DEFAULT_PROFILE).unwrap();
+        let own_profile = db::StorySettings {
+            profile: "custom:mine".into(),
+            ..settings
+        };
+        db::set_story_settings(&conn, custom, &own_profile).unwrap();
+        set_voice(&conn, chosen, OTHER_VOICE).unwrap();
+        for story in [chosen, custom] {
+            request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+            request_asset(&conn, story, 0, KIND_IMAGE).unwrap();
+        }
+        // As an older build left them: the voice changed after queueing. The images still match.
+        conn.execute(
+            "UPDATE scene_assets SET voice_id = ?1 WHERE kind = 'audio'",
+            [BEDTIME_VOICE],
+        )
+        .unwrap();
+        conn.execute("UPDATE scene_assets SET estimate_credits = 5", [])
+            .unwrap();
+
+        retarget_all_queued(&conn).unwrap();
+
+        for (story, voice) in [(chosen, OTHER_VOICE), (custom, DEFAULT_VOICE)] {
+            let assets = list_assets(&conn, story).unwrap();
+            assert_eq!(assets[0].voice_id.as_deref(), Some(voice));
+            assert_eq!(assets[0].estimate_credits, None);
+            assert_eq!(assets[1].estimate_credits, Some(5.0));
+        }
+    }
+
+    #[test]
+    fn a_new_profile_moves_queued_narration_to_its_default_voice() {
+        let (conn, story) = setup();
+        request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+        let settings = db::get_story_settings(&conn, story, profiles::DEFAULT_PROFILE).unwrap();
+        let bedtime = db::StorySettings {
+            profile: profiles::BEDTIME_PROFILE.into(),
+            ..settings
+        };
+        db::set_story_settings(&conn, story, &bedtime).unwrap();
+
+        retarget_queued(&conn, story).unwrap();
+
+        assert_eq!(
+            only_asset(&conn, story).voice_id.as_deref(),
+            Some(BEDTIME_VOICE)
         );
     }
 

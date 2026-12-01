@@ -303,16 +303,37 @@ const NOT_STARTED: &str =
     "story_id = ?1 AND position = ?2 AND kind = ?3 AND status = 'requested' AND started_at IS NULL";
 const REQUESTED: &str = "story_id = ?1 AND position = ?2 AND kind = ?3 AND status = 'requested'";
 
+/// Stores measured prices. `asked` holds the rows as they were when the pricing began and `estimates` uses their
+/// positions; a row that has moved since is followed, one whose text, model or voice changed gets no price.
 pub fn save_estimates(
     conn: &Connection,
     story_id: i64,
     kind: &str,
+    asked: &[QueuedRow],
+    tracked: &Tracked,
     estimates: &[(i64, f64)],
 ) -> Result<(), AppError> {
     for (position, credits) in estimates {
+        let Some(row) = asked.iter().find(|row| row.position == *position) else {
+            continue;
+        };
+        let Some(now) = tracked.now(conn, *position)? else {
+            continue;
+        };
         conn.execute(
-            &format!("UPDATE scene_assets SET estimate_credits = ?4 WHERE {NOT_STARTED}"),
-            params![story_id, position, kind, credits],
+            &format!(
+                "UPDATE scene_assets SET estimate_credits = ?4
+                 WHERE {NOT_STARTED} AND source = ?5 AND model_id = ?6 AND voice_id IS ?7"
+            ),
+            params![
+                story_id,
+                now,
+                kind,
+                credits,
+                row.source,
+                row.model_id,
+                row.voice_id
+            ],
         )?;
     }
     Ok(())
@@ -502,7 +523,7 @@ mod tests {
         let (conn, story) = setup();
         media::request_asset(&conn, story, 0, KIND_IMAGE).unwrap();
         media::request_asset(&conn, story, 1, KIND_IMAGE).unwrap();
-        save_estimates(&conn, story, KIND_IMAGE, &[(0, 12.0), (1, 7.0)]).unwrap();
+        price(&conn, story, &[(0, 12.0), (1, 7.0)], || {});
         mark_started(&conn, story, KIND_IMAGE, &[0, 1]).unwrap();
         let results = [
             ItemResult {
@@ -531,6 +552,28 @@ mod tests {
             ("failed", Some("boom"))
         );
         assert!(!assets[1].in_progress);
+    }
+
+    /// Prices the queued images, with `meanwhile` happening while the prices are measured.
+    fn price(conn: &Connection, story: i64, estimates: &[(i64, f64)], meanwhile: impl FnOnce()) {
+        let asked = queued_rows(conn, story, KIND_IMAGE).unwrap();
+        let positions: Vec<i64> = asked.iter().map(|row| row.position).collect();
+        let tracked = Tracked::new(conn, story, KIND_IMAGE, &positions).unwrap();
+        meanwhile();
+        save_estimates(conn, story, KIND_IMAGE, &asked, &tracked, estimates).unwrap();
+    }
+
+    #[test]
+    fn a_price_measured_for_another_model_is_not_stored() {
+        let (conn, story) = setup();
+        media::request_asset(&conn, story, 0, KIND_IMAGE).unwrap();
+
+        price(&conn, story, &[(0, 12.0)], || {
+            media::set_image_model(&conn, story, "flux-2-pro").unwrap();
+        });
+
+        let assets = media::list_assets(&conn, story).unwrap();
+        assert_eq!(assets[0].estimate_credits, None);
     }
 
     #[test]

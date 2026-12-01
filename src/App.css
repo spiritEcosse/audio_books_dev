@@ -161,6 +161,11 @@ summary { cursor: pointer; font-weight: 600; }
 .bar.notice { background: var(--accent-bg); border-color: var(--accent-line); animation: appear 0.3s ease; }
 .voice-about { flex: 1 1 220px; min-width: 0; color: #c9ced6; }
 .voice-preview { height: 28px; width: 220px; }
+.media-tools { flex: none; }
+.voice-samples { order: 1; flex: 1 0 100%; display: flex; flex-direction: column; gap: 8px; }
+.voice-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 20vh; overflow-y: auto; padding: 4px; }
+.voice-list button { padding: 4px 10px; font-size: 12px; }
+.voice-list button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 @keyframes appear { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 
 .run-split { position: relative; display: inline-flex; gap: 2px; }

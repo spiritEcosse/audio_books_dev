@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, type AssetKind, type MediaInfo, type Scene, type SceneAsset } from "./api";
 import { BusyButton } from "./BusyButton";
 import { type MediaBusy, type MediaChange, findAsset, formatCredits, hasSource, rowLocked, sceneCredits } from "./mediaCost";
-import { type RowAction, rowAction } from "./rowAction";
+import { type RowAction, abandonOffer, generateOffer, rowAction } from "./rowAction";
 import { RANGE_OPTIONS, type RangeMode, costTip, rangeBounds, rangeCost } from "./rangeRun";
 
 export interface Props {
@@ -112,15 +112,25 @@ function buttonLabel(action: RowAction): string {
 
 export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChange, onRange }: Props & { kind: AssetKind }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const [abandonAsked, setAbandonAsked] = useState(false);
+  /** What the open confirmation was asked about (see generateOffer); null when closed. */
+  const [generateAsked, setGenerateAsked] = useState<string | null>(null);
+  const [abandonAsked, setAbandonAsked] = useState<string | null>(null);
   const rowKey = `${kind}:${scene.position}`;
   const locked = disabled || rowLocked(busy, rowKey);
   const anyBusy = busy.length > 0;
   const asset = findAsset(media, scene.position, kind);
-  const [confirming, setConfirming] = useState(false);
   const action = rowAction(asset, sceneCredits(media, scene, kind));
   const empty = !hasSource(scene, kind);
   const nothingToGenerate = empty && action.kind === "generate";
+  const opRunning = rowLocked(busy, rowKey);
+  const offer = generateOffer(action, opRunning, {
+    source: kind === "image" ? scene.image_prompt : scene.text,
+    choice: kind === "image" ? media.image_model : media.voice_id,
+  });
+  const abandoning = abandonOffer(action, opRunning);
+  if (generateAsked !== null && generateAsked !== offer) setGenerateAsked(null);
+  if (abandonAsked !== null && abandonAsked !== abandoning) setAbandonAsked(null);
+  const confirming = generateAsked !== null && generateAsked === offer;
   const queued = asset?.status === "requested" && !asset.in_progress;
   const queuedFresh = asset?.status === "requested" && !asset.stale && !asset.in_progress;
   const mainTip =
@@ -130,12 +140,12 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
       onChange(() => api.collectMedia(storyId, kind), { key: rowKey, label: COLLECT_BUSY });
     } else if (action.kind === "generate") {
       setMenuOpen(false);
-      setConfirming(true);
+      setGenerateAsked(offer);
     }
   };
   const generate = () => {
     if (action.kind !== "generate") return;
-    setConfirming(false);
+    setGenerateAsked(null);
     const calls = rowCalls(kind, storyId, scene.position);
     const run = action.requestFirst ? () => calls.request().then(calls.generate) : calls.generate;
     onChange(run, { key: rowKey, label: GENERATE_BUSY });
@@ -176,7 +186,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
             disabled={locked}
             title="Запустить несколько сцен"
             onClick={() => {
-              setConfirming(false);
+              setGenerateAsked(null);
               setMenuOpen((open) => !open);
             }}
           >
@@ -225,7 +235,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
         </span>
       </div>
       {nothingToGenerate && <p className="muted small">{EMPTY_HINT[kind]}</p>}
-      {confirming && !empty && action.kind === "generate" && (
+      {confirming && action.kind === "generate" && (
         <div className="confirm price-box" role="status">
           <span>
             {KIND_LABEL[kind]}, сцена {scene.position + 1}:{" "}
@@ -237,7 +247,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
           <button type="button" disabled={locked} onClick={generate}>
             Запустить
           </button>
-          <button type="button" className="secondary" onClick={() => setConfirming(false)}>
+          <button type="button" className="secondary" onClick={() => setGenerateAsked(null)}>
             Отмена
           </button>
         </div>
@@ -259,12 +269,12 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
       {asset?.awaiting_result && (
         <div className="muted small">
           Генерация уже оплачена. Если результат не приходит, можно{" "}
-          <button type="button" className="linklike" disabled={locked} onClick={() => setAbandonAsked(true)}>
+          <button type="button" className="linklike" disabled={locked} onClick={() => setAbandonAsked(abandoning)}>
             отказаться и сгенерировать заново
           </button>
         </div>
       )}
-      {asset?.awaiting_result && abandonAsked && (
+      {abandonAsked !== null && abandonAsked === abandoning && (
         <div className="confirm danger-box" role="status">
           <span>Оплаченный результат пропадёт, и следующая генерация будет оплачена заново.</span>
           <button
@@ -272,7 +282,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
             className="destructive"
             disabled={locked}
             onClick={() => {
-              setAbandonAsked(false);
+              setAbandonAsked(null);
               onChange(() => api.abandonGeneration(storyId, scene.position, kind), {
                 key: rowKey,
                 label: "Отказываюсь…",
@@ -281,7 +291,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
           >
             Отказаться
           </button>
-          <button type="button" className="secondary" onClick={() => setAbandonAsked(false)}>
+          <button type="button" className="secondary" onClick={() => setAbandonAsked(null)}>
             Отмена
           </button>
         </div>

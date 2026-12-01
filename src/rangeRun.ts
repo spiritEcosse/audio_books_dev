@@ -1,7 +1,19 @@
 import { api, type AssetKind, type MediaInfo, type Scene, type SceneAsset } from "./api";
-import { findAsset, formatCredits, hasSource, sceneCredits } from "./mediaCost";
+import { findAsset, formatCredits, hasSource, isGlobalOp, type MediaBusy, sceneCredits } from "./mediaCost";
 
 export type RangeMode = "from" | "till";
+
+/** The key of the operations of a run over several scenes. */
+export const RANGE_KEY = "range";
+
+/**
+ * Whether a priced run still waits for its go-ahead. It is dropped, not just hidden, so that it cannot come back
+ * later: when a single row is worked on, or when nothing is left to run and the run is not being queued.
+ */
+export function keepsPlan(count: number, busy: readonly MediaBusy[]): boolean {
+  if (busy.some((op) => !isGlobalOp(op.key))) return false;
+  return count > 0 || busy.some((op) => op.key === RANGE_KEY);
+}
 
 export const RANGE_OPTIONS: readonly { mode: RangeMode; label: string; hint: string }[] = [
   { mode: "from", label: "Запустить отсюда", hint: "Эта сцена и все следующие. Готовое пропускается" },
