@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::db::NewScene;
+use crate::db::{NewScene, SceneEntry};
 use crate::error::AppError;
 
 /// Tables whose rows belong to the scene at their `position`.
@@ -16,56 +16,79 @@ const FIRST_PARKED: i64 = -1000;
 /// Added below every real or parked position while rows swap places, so that no two collide on the way.
 const IN_TRANSIT: i64 = -1_000_000_000;
 
+/// A scene as it is stored now, in the list or put away.
+struct Stored {
+    position: i64,
+    /// Unknown for scenes put away by an older build and for orphaned rows.
+    id: Option<i64>,
+    scene: NewScene,
+}
+
 fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
+}
+
+fn blank(scene: &NewScene) -> bool {
+    scene.text.is_empty() && scene.image_prompt.is_empty()
 }
 
 /// Gives each unmatched new scene the closest unused old scene that `fits`.
 fn pair(
     matched: &mut [Option<i64>],
     used: &mut [i64],
-    old: &[(i64, NewScene)],
-    new: &[NewScene],
+    old: &[Stored],
+    new: &[SceneEntry],
     fits: impl Fn(&NewScene, &NewScene) -> bool,
 ) {
-    for (index, scene) in new.iter().enumerate() {
+    for (index, entry) in new.iter().enumerate() {
         if matched[index].is_some() {
             continue;
         }
         let found = old
             .iter()
-            .filter(|(position, before)| !used.contains(position) && fits(before, scene))
-            .min_by_key(|(position, _)| (position - index as i64).abs());
-        if let Some((position, _)) = found {
-            matched[index] = Some(*position);
-            used[index] = *position;
+            .filter(|old| !used.contains(&old.position) && fits(&old.scene, &entry.scene))
+            .min_by_key(|old| (old.position - index as i64).abs());
+        if let Some(old) = found {
+            matched[index] = Some(old.position);
+            used[index] = old.position;
         }
     }
 }
 
-/// For every new scene, the position (current or parked) of the scene it continues, if any.
-fn match_scenes(
-    current: &[(i64, NewScene)],
-    parked: &[(i64, NewScene)],
-    new: &[NewScene],
-) -> Vec<Option<i64>> {
-    let mut matched = vec![None; new.len()];
+/// For every new scene, the position (current or parked) of the scene it continues, if any. A known id decides;
+/// the rest is guessed from the text and prompt.
+fn match_scenes(current: &[Stored], parked: &[Stored], new: &[SceneEntry]) -> Vec<Option<i64>> {
+    let mut matched: Vec<Option<i64>> = new
+        .iter()
+        .map(|entry| {
+            let id = entry.id?;
+            let old = current.iter().chain(parked).find(|old| old.id == Some(id));
+            old.map(|old| old.position)
+        })
+        .collect();
     // Indexed like `matched`; i64::MIN marks "nothing taken", a value no scene sits at.
-    let mut used = vec![i64::MIN; new.len()];
-    let unchanged = |a: &NewScene, b: &NewScene| a == b;
+    let mut used: Vec<i64> = matched.iter().map(|m| m.unwrap_or(i64::MIN)).collect();
+    // When ids already tie the two lists together, a scene that no id claims is a different scene even if it
+    // looks the same by being empty or by sitting at the same place.
+    let by_id = matched.iter().flatten().any(|position| *position >= 0);
+    let unchanged = |a: &NewScene, b: &NewScene| a == b && !(by_id && blank(b));
+    let put_away = |a: &NewScene, b: &NewScene| a == b && !blank(b);
     let text = |a: &NewScene, b: &NewScene| same(&a.text, &b.text);
     let prompt = |a: &NewScene, b: &NewScene| same(&a.image_prompt, &b.image_prompt);
     pair(&mut matched, &mut used, current, new, unchanged);
     pair(&mut matched, &mut used, current, new, text);
     pair(&mut matched, &mut used, current, new, prompt);
-    pair(&mut matched, &mut used, parked, new, unchanged);
+    pair(&mut matched, &mut used, parked, new, put_away);
     pair(&mut matched, &mut used, parked, new, text);
+    if by_id {
+        return matched;
+    }
     // Rewritten in place: it keeps its media, which then shows as outdated.
     for index in 0..new.len() {
         let position = index as i64;
         if matched[index].is_none()
             && !used.contains(&position)
-            && current.iter().any(|(p, _)| *p == position)
+            && current.iter().any(|old| old.position == position)
         {
             matched[index] = Some(position);
             used[index] = position;
@@ -74,22 +97,35 @@ fn match_scenes(
     matched
 }
 
-fn scenes_from(
-    conn: &Connection,
-    sql: &str,
-    story_id: i64,
-) -> Result<Vec<(i64, NewScene)>, AppError> {
+fn scenes_from(conn: &Connection, sql: &str, story_id: i64) -> Result<Vec<Stored>, AppError> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([story_id], |row| {
-        Ok((
-            row.get(0)?,
-            NewScene {
-                text: row.get(1)?,
-                image_prompt: row.get(2)?,
+        Ok(Stored {
+            position: row.get(0)?,
+            id: row.get(1)?,
+            scene: NewScene {
+                text: row.get(2)?,
+                image_prompt: row.get(3)?,
             },
-        ))
+        })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn current_scenes(conn: &Connection, story_id: i64) -> Result<Vec<Stored>, AppError> {
+    scenes_from(
+        conn,
+        "SELECT position, id, text, image_prompt FROM scenes WHERE story_id = ?1 ORDER BY position",
+        story_id,
+    )
+}
+
+fn parked_scenes(conn: &Connection, story_id: i64) -> Result<Vec<Stored>, AppError> {
+    scenes_from(
+        conn,
+        "SELECT position, scene_id, text, image_prompt FROM parked_scenes WHERE story_id = ?1 ORDER BY position DESC",
+        story_id,
+    )
 }
 
 fn has_rows(conn: &Connection, story_id: i64, position: i64) -> Result<bool, AppError> {
@@ -109,11 +145,7 @@ fn has_rows(conn: &Connection, story_id: i64, position: i64) -> Result<bool, App
 }
 
 /// Positions that hold rows although no scene is there (left by an older build).
-fn orphans(
-    conn: &Connection,
-    story_id: i64,
-    current: &[(i64, NewScene)],
-) -> Result<Vec<i64>, AppError> {
+fn orphans(conn: &Connection, story_id: i64, current: &[Stored]) -> Result<Vec<i64>, AppError> {
     let mut found = Vec::new();
     for table in TABLES {
         let mut stmt = conn.prepare(&format!(
@@ -121,7 +153,7 @@ fn orphans(
         ))?;
         for position in stmt.query_map([story_id], |row| row.get::<_, i64>(0))? {
             let position = position?;
-            if !found.contains(&position) && current.iter().all(|(p, _)| *p != position) {
+            if !found.contains(&position) && current.iter().all(|old| old.position != position) {
                 found.push(position);
             }
         }
@@ -131,25 +163,44 @@ fn orphans(
 
 /// Moves the rows of every scene to where the new list puts it. Call inside the transaction that replaces the
 /// scenes, before the old ones are deleted.
-pub fn follow(conn: &Connection, story_id: i64, new: &[NewScene]) -> Result<(), AppError> {
-    let current = scenes_from(
-        conn,
-        "SELECT position, text, image_prompt FROM scenes WHERE story_id = ?1 ORDER BY position",
-        story_id,
-    )?;
-    let parked = scenes_from(
-        conn,
-        "SELECT position, text, image_prompt FROM parked_scenes WHERE story_id = ?1 ORDER BY position DESC",
-        story_id,
-    )?;
+pub fn follow(conn: &Connection, story_id: i64, new: &[SceneEntry]) -> Result<(), AppError> {
+    let current = current_scenes(conn, story_id)?;
+    let parked = parked_scenes(conn, story_id)?;
     let matched = match_scenes(&current, &parked, new);
+    apply(conn, story_id, &current, &parked, &matched)
+}
 
+/// Like `follow` for an edit of the current list, where ids say exactly which scene went where: nothing is
+/// guessed and nothing put away comes back.
+pub fn follow_ids(conn: &Connection, story_id: i64, new: &[SceneEntry]) -> Result<(), AppError> {
+    let current = current_scenes(conn, story_id)?;
+    let parked = parked_scenes(conn, story_id)?;
+    let matched: Vec<Option<i64>> = new
+        .iter()
+        .map(|entry| {
+            let id = entry.id?;
+            let old = current.iter().find(|old| old.id == Some(id));
+            old.map(|old| old.position)
+        })
+        .collect();
+    apply(conn, story_id, &current, &parked, &matched)
+}
+
+/// `matched` holds, for every new position, the old position whose rows go there. Rows of scenes nothing
+/// matched are put away.
+fn apply(
+    conn: &Connection,
+    story_id: i64,
+    current: &[Stored],
+    parked: &[Stored],
+    matched: &[Option<i64>],
+) -> Result<(), AppError> {
     let mut moves: HashMap<i64, i64> = matched
         .iter()
         .enumerate()
         .filter_map(|(index, from)| from.map(|from| (from, index as i64)))
         .collect();
-    for (position, _) in &parked {
+    for Stored { position, .. } in parked {
         if moves.contains_key(position) {
             conn.execute(
                 "DELETE FROM parked_scenes WHERE story_id = ?1 AND position = ?2",
@@ -159,7 +210,7 @@ pub fn follow(conn: &Connection, story_id: i64, new: &[NewScene]) -> Result<(), 
     }
     let mut next_slot = parked
         .iter()
-        .map(|(position, _)| position - 1)
+        .map(|old| old.position - 1)
         .min()
         .unwrap_or(FIRST_PARKED);
     // Orphans have no known text, so they are put away and never matched.
@@ -167,16 +218,17 @@ pub fn follow(conn: &Connection, story_id: i64, new: &[NewScene]) -> Result<(), 
         text: String::new(),
         image_prompt: String::new(),
     };
-    let lost = orphans(conn, story_id, &current)?;
+    let lost = orphans(conn, story_id, current)?;
     let leaving = current
         .iter()
-        .map(|(position, scene)| (*position, scene))
-        .chain(lost.iter().map(|position| (*position, &unknown)));
-    for (position, scene) in leaving {
+        .map(|old| (old.position, old.id, &old.scene))
+        .chain(lost.iter().map(|position| (*position, None, &unknown)));
+    for (position, id, scene) in leaving {
         if !moves.contains_key(&position) && has_rows(conn, story_id, position)? {
             conn.execute(
-                "INSERT INTO parked_scenes (story_id, position, text, image_prompt) VALUES (?1, ?2, ?3, ?4)",
-                params![story_id, next_slot, scene.text, scene.image_prompt],
+                "INSERT INTO parked_scenes (story_id, position, text, image_prompt, scene_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![story_id, next_slot, scene.text, scene.image_prompt, id],
             )?;
             moves.insert(position, next_slot);
             next_slot -= 1;

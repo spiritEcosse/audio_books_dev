@@ -35,6 +35,12 @@ describe("media cost", () => {
     expect(summary.queuedExact).toBe(true);
   });
 
+  test("does not count an empty scene as missing", () => {
+    const empty = { ...scene, text: "", image_prompt: " " };
+
+    expect(summarize(media([]), [empty]).missing.items).toBe(0);
+  });
+
   test("locks a row for its own or a global operation only", () => {
     expect(rowLocked([{ key: "image:1", label: "" }], "image:0")).toBe(false);
     expect(rowLocked([{ key: "image:0", label: "" }], "image:0")).toBe(true);
