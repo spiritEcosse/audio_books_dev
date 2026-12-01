@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api, type AssetKind, type MediaInfo, type Scene, type SceneAsset } from "./api";
 import { BusyButton } from "./BusyButton";
 import { type MediaBusy, type MediaChange, findAsset, formatCredits, rowLocked, sceneCredits } from "./mediaCost";
+import { type RowAction, rowAction } from "./rowAction";
 import { RANGE_OPTIONS, type RangeMode, costTip, rangeBounds, rangeCost } from "./rangeRun";
 
 export interface Props {
@@ -27,7 +28,7 @@ function statusText(asset: SceneAsset | undefined): string {
   if (asset.status === "requested") {
     if (asset.awaiting_result) return "оплачено, результат ещё не получен";
     if (asset.in_progress) return "генерируется…";
-    return asset.stale ? "в очереди (текст изменился, обновите запрос)" : "в очереди";
+    return asset.stale ? "в очереди (текст изменился)" : "в очереди";
   }
   return asset.stale ? "устарело: текст сцены изменился" : "готово";
 }
@@ -85,19 +86,10 @@ function UpscaleRow({ asset, storyId, position, rowKey, locked, busy, onChange }
   );
 }
 
-const QUEUE_LABEL = "Поставить в очередь";
-const QUEUE_BUSY = "Ставлю в очередь…";
 const PRICE_BUSY = "Измеряю точную цену…";
 const COLLECT_BUSY = "Забираю результат… до 10 минут, кредиты не тратятся";
 const GENERATE_BUSY = "Генерирую… обычно до пары минут";
-
-interface MainAction {
-  label: string;
-  /** What the button says while its action runs. */
-  busyLabel: string;
-  /** null: nothing to do right now, the button stays disabled. */
-  run: (() => Promise<MediaInfo>) | null;
-}
+const CANCEL_BUSY = "Убираю из очереди…";
 
 function rowCalls(kind: AssetKind, storyId: number, position: number) {
   return {
@@ -107,29 +99,11 @@ function rowCalls(kind: AssetKind, storyId: number, position: number) {
   };
 }
 
-/** The one button of an asset row: queue it, then generate (the price is on the button and in the tooltip). */
-function mainAction(
-  asset: SceneAsset | undefined,
-  kind: AssetKind,
-  storyId: number,
-  scene: Scene,
-  media: MediaInfo,
-): MainAction {
-  const { request, generate } = rowCalls(kind, storyId, scene.position);
-  if (asset?.status !== "requested") return { label: QUEUE_LABEL, run: request, busyLabel: QUEUE_BUSY };
-  if (asset.awaiting_result) {
-    return { label: "Забрать результат", run: () => api.collectMedia(storyId, kind), busyLabel: COLLECT_BUSY };
-  }
-  if (asset.in_progress) return { label: "Генерируется…", run: null, busyLabel: GENERATE_BUSY };
-  if (asset.stale) return { label: "Обновить запрос", run: request, busyLabel: QUEUE_BUSY };
-  const exact = asset.estimate_credits != null;
-  const credits = asset.estimate_credits ?? sceneCredits(media, scene, kind);
-  const verb = asset.file_path ? "Перегенерировать" : "Сгенерировать";
-  return {
-    label: `${verb} (${exact ? "" : "≈"}${formatCredits(credits)} кр.)`,
-    run: generate,
-    busyLabel: GENERATE_BUSY,
-  };
+function buttonLabel(action: RowAction): string {
+  if (action.kind === "collect") return "Забрать результат";
+  if (action.kind === "running") return "Генерируется…";
+  const verb = action.again ? "Перегенерировать" : "Сгенерировать";
+  return `${verb} (${action.exact ? "" : "≈"}${formatCredits(action.credits)} кр.)`;
 }
 
 export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChange, onRange }: Props & { kind: AssetKind }) {
@@ -139,12 +113,27 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
   const locked = disabled || rowLocked(busy, rowKey);
   const anyBusy = busy.length > 0;
   const asset = findAsset(media, scene.position, kind);
-  const action = mainAction(asset, kind, storyId, scene, media);
+  const [confirming, setConfirming] = useState(false);
+  const action = rowAction(asset, sceneCredits(media, scene, kind));
+  const queued = asset?.status === "requested" && !asset.in_progress;
   const queuedFresh = asset?.status === "requested" && !asset.stale && !asset.in_progress;
   const mainTip =
-    asset?.status === "requested"
-      ? costTip(rangeCost(media, scenes, kind, scene.position, scene.position))
-      : `Стоимость: ≈${formatCredits(sceneCredits(media, scene, kind))} кр. Кредиты не тратятся, пока не нажмёте «Сгенерировать»`;
+    action.kind === "generate" ? "Сначала спросит подтверждение: кредиты тратятся только после «Запустить»" : undefined;
+  const onMain = () => {
+    if (action.kind === "collect") {
+      onChange(() => api.collectMedia(storyId, kind), { key: rowKey, label: COLLECT_BUSY });
+    } else if (action.kind === "generate") {
+      setMenuOpen(false);
+      setConfirming(true);
+    }
+  };
+  const generate = () => {
+    if (action.kind !== "generate") return;
+    setConfirming(false);
+    const calls = rowCalls(kind, storyId, scene.position);
+    const run = action.requestFirst ? () => calls.request().then(calls.generate) : calls.generate;
+    onChange(run, { key: rowKey, label: GENERATE_BUSY });
+  };
   const costOf = (mode: RangeMode) => {
     const { from, to } = rangeBounds(scenes, mode, scene.position);
     return rangeCost(media, scenes, kind, from, to);
@@ -164,11 +153,12 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
             className="outline"
             busy={busy}
             tag={rowKey}
-            disabled={locked || action.run === null}
+            disabled={locked || action.kind === "running"}
             title={mainTip}
-            onClick={() => action.run && onChange(action.run, { key: rowKey, label: action.busyLabel })}
+            aria-expanded={action.kind === "generate" ? confirming : undefined}
+            onClick={onMain}
           >
-            {action.label}
+            {buttonLabel(action)}
           </BusyButton>
           <button
             type="button"
@@ -177,7 +167,10 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
             aria-expanded={menuOpen}
             disabled={locked}
             title="Запустить несколько сцен"
-            onClick={() => setMenuOpen((open) => !open)}
+            onClick={() => {
+              setConfirming(false);
+              setMenuOpen((open) => !open);
+            }}
           >
             ▾
           </button>
@@ -223,6 +216,37 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
           )}
         </span>
       </div>
+      {confirming && action.kind === "generate" && (
+        <div className="confirm price-box" role="status">
+          <span>
+            {KIND_LABEL[kind]}, сцена {scene.position + 1}:{" "}
+            <strong>
+              {action.exact ? "" : "≈"}
+              {formatCredits(action.credits)} кр.
+            </strong>
+          </span>
+          <button type="button" disabled={locked} onClick={generate}>
+            Запустить
+          </button>
+          <button type="button" className="secondary" onClick={() => setConfirming(false)}>
+            Отмена
+          </button>
+        </div>
+      )}
+      {queued && !confirming && (
+        <div>
+          <button
+            type="button"
+            className="ghost"
+            disabled={locked}
+            onClick={() =>
+              onChange(() => api.cancelRequest(storyId, scene.position, kind), { key: rowKey, label: CANCEL_BUSY })
+            }
+          >
+            Убрать из очереди
+          </button>
+        </div>
+      )}
       {asset?.awaiting_result && (
         <div className="muted small">
           Генерация уже оплачена. Если результат не приходит, можно{" "}

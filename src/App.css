@@ -84,6 +84,7 @@ summary { cursor: pointer; font-weight: 600; }
 .box { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
 .error { padding: 8px 12px; border: 1px solid var(--red-line); border-radius: 10px; background: var(--red-bg); color: var(--red); }
 .confirm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border-radius: 10px; font-size: 13px; }
+.price-box { border: 1px solid var(--accent-line); background: var(--accent-bg); animation: appear 0.2s ease; }
 .danger-box { border: 1px solid var(--red-line); background: var(--red-bg); color: var(--text); }
 .spinner { display: inline-block; width: 0.9em; height: 0.9em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -0.1em; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
