@@ -5,7 +5,7 @@ import { BusyButton } from "./BusyButton";
 import { type MediaBusy, type MediaChange, findAsset, formatCredits, rowLocked, sceneCredits } from "./mediaCost";
 import { RANGE_OPTIONS, type RangeMode, costTip, rangeBounds, rangeCost } from "./rangeRun";
 
-interface Props {
+export interface Props {
   storyId: number;
   scene: Scene;
   media: MediaInfo;
@@ -60,6 +60,7 @@ function UpscaleRow({ asset, storyId, position, rowKey, locked, busy, onChange }
       <span className="muted">Для видео:</span>
       <button
         type="button"
+        className="secondary"
         disabled={locked || done}
         title={
           done
@@ -131,8 +132,9 @@ function mainAction(
   };
 }
 
-function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChange, onRange }: Props & { kind: AssetKind }) {
+export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChange, onRange }: Props & { kind: AssetKind }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [abandonAsked, setAbandonAsked] = useState(false);
   const rowKey = `${kind}:${scene.position}`;
   const locked = disabled || rowLocked(busy, rowKey);
   const anyBusy = busy.length > 0;
@@ -151,7 +153,7 @@ function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChang
     <div className="asset">
       <div className="asset-head">
         <strong>{KIND_LABEL[kind]}</strong>
-        <span className={`status ${asset?.status ?? "none"}`}>{statusText(asset)}</span>
+        <span className={`status ${asset?.status === "ready" && asset.stale ? "requested" : (asset?.status ?? "none")}`}>{statusText(asset)}</span>
         <span className="muted">
           {asset?.estimate_credits != null
             ? `${formatCredits(asset.estimate_credits)} кр. (точно)`
@@ -159,6 +161,7 @@ function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChang
         </span>
         <span className="run-split">
           <BusyButton
+            className="outline"
             busy={busy}
             tag={rowKey}
             disabled={locked || action.run === null}
@@ -169,7 +172,7 @@ function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChang
           </BusyButton>
           <button
             type="button"
-            className="run-split-toggle"
+            className="secondary run-split-toggle"
             aria-label="Варианты запуска"
             aria-expanded={menuOpen}
             disabled={locked}
@@ -221,22 +224,32 @@ function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, onChang
         </span>
       </div>
       {asset?.awaiting_result && (
-        <div className="muted">
+        <div className="muted small">
           Генерация уже оплачена. Если результат не приходит, можно{" "}
+          <button type="button" className="linklike" disabled={locked} onClick={() => setAbandonAsked(true)}>
+            отказаться и сгенерировать заново
+          </button>
+        </div>
+      )}
+      {asset?.awaiting_result && abandonAsked && (
+        <div className="confirm danger-box" role="status">
+          <span>Оплаченный результат пропадёт, и следующая генерация будет оплачена заново.</span>
           <button
             type="button"
+            className="destructive"
             disabled={locked}
-            title="Следующая генерация будет оплачена заново"
             onClick={() => {
-              if (window.confirm("Отказаться от оплаченной генерации? Новая будет стоить кредитов заново.")) {
-                onChange(() => api.abandonGeneration(storyId, scene.position, kind), {
-                  key: rowKey,
-                  label: "Отказываюсь…",
-                });
-              }
+              setAbandonAsked(false);
+              onChange(() => api.abandonGeneration(storyId, scene.position, kind), {
+                key: rowKey,
+                label: "Отказываюсь…",
+              });
             }}
           >
-            отказаться и сгенерировать заново
+            Отказаться
+          </button>
+          <button type="button" className="secondary" onClick={() => setAbandonAsked(false)}>
+            Отмена
           </button>
         </div>
       )}
@@ -260,7 +273,7 @@ export async function readBytes(file: File): Promise<number[]> {
   return Array.from(new Uint8Array(await file.arrayBuffer()));
 }
 
-function ReferenceRow({ scene, storyId, media, disabled, onChange }: Props) {
+export function ReferenceRow({ scene, storyId, media, disabled, onChange }: Props) {
   const reference = media.references.find((ref) => ref.position === scene.position);
   const fileName = reference?.file_path.split(/[\\/]/).pop();
   return (
@@ -285,7 +298,7 @@ function ReferenceRow({ scene, storyId, media, disabled, onChange }: Props) {
       {reference && (
         <span>
           {fileName}{" "}
-          <button disabled={disabled} onClick={() => onChange(() => api.clearSceneReference(storyId, scene.position))}>
+          <button type="button" className="ghost" aria-label="Убрать референс" disabled={disabled} onClick={() => onChange(() => api.clearSceneReference(storyId, scene.position))}>
             ×
           </button>
         </span>
@@ -296,7 +309,7 @@ function ReferenceRow({ scene, storyId, media, disabled, onChange }: Props) {
 }
 
 /** Which of the story's characters go into this scene's image (all of them unless switched off). */
-function CharacterRow({ scene, storyId, media, disabled, onChange }: Props) {
+export function CharacterRow({ scene, storyId, media, disabled, onChange }: Props) {
   if (media.characters.length === 0) return null;
   const isOff = (characterId: number) =>
     media.character_off.some((off) => off.position === scene.position && off.character_id === characterId);
@@ -316,17 +329,6 @@ function CharacterRow({ scene, storyId, media, disabled, onChange }: Props) {
           {character.name}
         </label>
       ))}
-    </div>
-  );
-}
-
-export function SceneMedia(props: Props) {
-  return (
-    <div className="scene-media">
-      <AssetRow {...props} kind="image" />
-      <CharacterRow {...props} />
-      <ReferenceRow {...props} />
-      <AssetRow {...props} kind="audio" />
     </div>
   );
 }

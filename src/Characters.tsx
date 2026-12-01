@@ -46,8 +46,8 @@ export function Characters({ media, disabled, onChange }: Props) {
   };
 
   return (
-    <details className="characters" open={media.characters.length > 0}>
-      <summary>Персонажи ({media.characters.length})</summary>
+    <div className="characters">
+      <strong>Персонажи ({media.characters.length})</strong>
       <p className="muted small">
         Картинка персонажа уходит в генерацию каждой сцены как референс. В строке сцены её можно выключить. Пока
         есть персонажи, картинка сцены 1 как образец стиля не используется.
@@ -55,12 +55,14 @@ export function Characters({ media, disabled, onChange }: Props) {
       <ul>
         {media.characters.map((character) => (
           <li key={character.id}>
-            <img className="scene-reference" src={convertFileSrc(character.file_path)} alt={character.name} />
+            <img className="avatar" src={convertFileSrc(character.file_path)} alt={character.name} />
             <strong>{character.name}</strong>
             <button
               type="button"
+              className="ghost"
               disabled={disabled}
               title="Удалить персонажа"
+              aria-label={`Удалить персонажа ${character.name}`}
               onClick={() => onChange(() => api.removeCharacter(media.story_id, character.id))}
             >
               ×
@@ -107,6 +109,6 @@ export function Characters({ media, disabled, onChange }: Props) {
           Сгенерировать (≈{formatCredits(generationCredits)} кр.)
         </button>
       </div>
-    </details>
+    </div>
   );
 }

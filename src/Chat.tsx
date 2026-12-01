@@ -39,7 +39,8 @@ export function Chat({ messages, pendingText, busy, onSend, onAccept, onReject }
   }
 
   return (
-    <section className="chat">
+    <section className="chat" aria-label="Чат с Claude">
+      <h2>Чат с Claude</h2>
       <div className="chat-log">
         {messages.length === 0 && !pendingText && (
           <p className="muted">
@@ -83,7 +84,8 @@ export function Chat({ messages, pendingText, busy, onSend, onAccept, onReject }
       </div>
       <div className="chat-input">
         <textarea
-          rows={2}
+          rows={3}
+          aria-label="Сообщение Claude"
           placeholder="Сообщение Claude (Enter — отправить, Shift+Enter — новая строка)"
           value={draft}
           disabled={busy}

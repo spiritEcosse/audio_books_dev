@@ -112,19 +112,20 @@ export function YoutubeFields({ form, disabled, onChange }: Props) {
       <p className="muted small">
         У детских видео YouTube сам отключает комментарии; у остальных действуют настройки канала.
       </p>
-      <label>
-        Доступ
-        <select
-          value={form.visibility}
-          onChange={(e) => onChange({ visibility: e.target.value as YoutubeVisibility })}
-        >
-          {VISIBILITY.map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
+      <fieldset className="youtube-question">
+        <legend>Доступ</legend>
+        {VISIBILITY.map(([value, label]) => (
+          <label key={value}>
+            <input
+              type="radio"
+              name="youtube-visibility"
+              checked={form.visibility === value}
+              onChange={() => onChange({ visibility: value })}
+            />
+            {label}
+          </label>
+        ))}
+      </fieldset>
       {form.visibility === "scheduled" && (
         <label>
           Время публикации (местное)
