@@ -28,11 +28,11 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 12.5.1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -46,7 +46,7 @@ jobs:
       - run: pnpm tauri build --bundles app
       # tar keeps the executable bits that a plain artifact upload drops.
       - run: tar -czf "$RUNNER_TEMP/audiobooks-macos.tar.gz" -C src-tauri/target/release/bundle/macos .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: audiobooks-macos
           path: ${{ runner.temp }}/audiobooks-macos.tar.gz
