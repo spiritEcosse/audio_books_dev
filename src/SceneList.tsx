@@ -14,7 +14,7 @@ import {
 } from "./rangeRun";
 import { MediaToolbar } from "./MediaToolbar";
 import { SceneCard, type DropSide } from "./SceneCard";
-import { type Draft, type Drafts, draftChanged, dropIndex, orphanedDrafts, sceneListKey, startDraft } from "./sceneEdit";
+import { type Draft, type Drafts, draftToSave, dropIndex, orphanedDrafts, sameContent, sceneListKey, startDraft } from "./sceneEdit";
 import { OrphanedDrafts } from "./SceneEditor";
 import { NONE_OPEN, type Opened, isOpen, toggleCard } from "./sceneCards";
 
@@ -182,9 +182,10 @@ export function SceneList(props: Props) {
   const save = async (scene: Scene) => {
     const draft = drafts.get(scene.id);
     if (!draft) return;
-    if (draftChanged(draft, scene)) {
+    const next = draftToSave(draft, scene, withMedia);
+    if (!sameContent(next, scene)) {
       const saved = await props.onSceneChange(async () => ({
-        detail: await api.updateScene(storyId, scene.id, draft.text, draft.imagePrompt),
+        detail: await api.updateScene(storyId, scene.id, next.text, next.image_prompt),
       }));
       if (!saved) return;
     }
@@ -320,6 +321,7 @@ export function SceneList(props: Props) {
             scene={scene}
             scenes={scenes}
             media={shownMedia}
+            withMedia={withMedia}
             open={isOpen(opened, scene.id)}
             showTags={withMedia && showTags}
             disabled={disabled}
@@ -342,6 +344,11 @@ export function SceneList(props: Props) {
             onEdit={() => edit(scene)}
             onDraft={(draft) => setDraft(scene.id, draft)}
             onSave={() => void save(scene)}
+            onRestoreVersion={(versionId) =>
+              void props.onSceneChange(async () => ({
+                detail: await api.restoreSceneVersion(storyId, versionId),
+              }))
+            }
             onInsert={() => void insertAfter(scene)}
             onDelete={() => void remove(scene)}
             onMove={(to) => void move(scene.id, to)}

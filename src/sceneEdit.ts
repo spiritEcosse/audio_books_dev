@@ -17,12 +17,12 @@ export function arrowIndex(key: string, from: number, count: number): number | n
   return to !== from && to >= 0 && to < count ? to : null;
 }
 
-interface Content {
+export interface Content {
   readonly text: string;
   readonly image_prompt: string;
 }
 
-const sameContent = (a: Content, b: Content) => a.text === b.text && a.image_prompt === b.image_prompt;
+export const sameContent = (a: Content, b: Content) => a.text === b.text && a.image_prompt === b.image_prompt;
 
 /**
  * Finds the scene a recreated one continues: restoring a version gives every scene a new id, so only ids
@@ -96,18 +96,26 @@ export function startDraft(scene: Scene): Draft {
   };
 }
 
-/** The saved scene no longer is what the user began to edit. */
-export function draftOutdated(draft: Draft, scene: Scene): boolean {
-  return !sameContent(draft.base, scene);
+/** The image prompt was typed in and is not saved. */
+export function promptEdited(draft: Draft): boolean {
+  return draft.imagePrompt !== draft.base.image_prompt;
 }
 
-export function draftChanged(draft: Draft, scene: Scene): boolean {
-  return draft.text !== scene.text || draft.imagePrompt !== scene.image_prompt;
+/** What saving writes. A prompt neither shown nor typed in stays as the scene has it now. */
+export function draftToSave(draft: Draft, scene: Scene, promptShown: boolean): Content {
+  const keepsOwn = promptShown || promptEdited(draft);
+  return { text: draft.text, image_prompt: keepsOwn ? draft.imagePrompt : scene.image_prompt };
+}
+
+/** The saved scene no longer is what the user began to edit, in a part that saving would replace. */
+export function draftOutdated(draft: Draft, scene: Scene, promptShown: boolean): boolean {
+  if (draft.base.text !== scene.text) return true;
+  return (promptShown || promptEdited(draft)) && draft.base.image_prompt !== scene.image_prompt;
 }
 
 /** Something was typed that is not saved. */
 export function draftEdited(draft: Draft): boolean {
-  return draft.text !== draft.base.text || draft.imagePrompt !== draft.base.image_prompt;
+  return draft.text !== draft.base.text || promptEdited(draft);
 }
 
 /** Typing whose scene is no longer in the list. */

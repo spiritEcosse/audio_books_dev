@@ -55,9 +55,15 @@ fn pair(
     }
 }
 
-/// For every new scene, the position (current or parked) of the scene it continues, if any. A known id decides;
-/// the rest is guessed from the text and prompt.
-fn match_scenes(current: &[Stored], parked: &[Stored], new: &[SceneEntry]) -> Vec<Option<i64>> {
+struct Matches {
+    /// For every new scene, the position (current or parked) of the scene it continues, if any.
+    from: Vec<Option<i64>>,
+    /// New indices matched only by sitting at the same place: nothing in their content says they continue it.
+    in_place: Vec<usize>,
+}
+
+/// A known id decides; the rest is guessed from the text and prompt, and last from the place.
+fn match_scenes(current: &[Stored], parked: &[Stored], new: &[SceneEntry]) -> Matches {
     let mut matched: Vec<Option<i64>> = new
         .iter()
         .map(|entry| {
@@ -80,8 +86,12 @@ fn match_scenes(current: &[Stored], parked: &[Stored], new: &[SceneEntry]) -> Ve
     pair(&mut matched, &mut used, current, new, prompt);
     pair(&mut matched, &mut used, parked, new, put_away);
     pair(&mut matched, &mut used, parked, new, text);
+    let mut in_place = Vec::new();
     if by_id {
-        return matched;
+        return Matches {
+            from: matched,
+            in_place,
+        };
     }
     // Rewritten in place: it keeps its media, which then shows as outdated.
     for index in 0..new.len() {
@@ -92,9 +102,13 @@ fn match_scenes(current: &[Stored], parked: &[Stored], new: &[SceneEntry]) -> Ve
         {
             matched[index] = Some(position);
             used[index] = position;
+            in_place.push(index);
         }
     }
-    matched
+    Matches {
+        from: matched,
+        in_place,
+    }
 }
 
 fn scenes_from(conn: &Connection, sql: &str, story_id: i64) -> Result<Vec<Stored>, AppError> {
@@ -167,7 +181,7 @@ pub fn follow(conn: &Connection, story_id: i64, new: &[SceneEntry]) -> Result<()
     let current = current_scenes(conn, story_id)?;
     let parked = parked_scenes(conn, story_id)?;
     let matched = match_scenes(&current, &parked, new);
-    apply(conn, story_id, &current, &parked, &matched)
+    apply(conn, story_id, &current, &parked, &matched.from)
 }
 
 /// Like `follow` for an edit of the current list, where ids say exactly which scene went where: nothing is
@@ -184,6 +198,102 @@ pub fn follow_ids(conn: &Connection, story_id: i64, new: &[SceneEntry]) -> Resul
         })
         .collect();
     apply(conn, story_id, &current, &parked, &matched)
+}
+
+/// Like `follow` for a list without ids (Claude's): also returns it with the id each scene keeps, so that the
+/// scene's history stays with it. A removed scene is only remembered while it has media: one without that Claude
+/// drops and later adds again gets a new id and does not find its history.
+pub fn follow_and_identify(
+    conn: &Connection,
+    story_id: i64,
+    new: &[NewScene],
+) -> Result<Vec<SceneEntry>, AppError> {
+    let mut entries: Vec<SceneEntry> = new
+        .iter()
+        .map(|scene| SceneEntry {
+            id: None,
+            scene: scene.clone(),
+        })
+        .collect();
+    let current = current_scenes(conn, story_id)?;
+    let parked = parked_scenes(conn, story_id)?;
+    let matched = match_scenes(&current, &parked, &entries);
+    // Before the rows move: it looks at which old scenes have any.
+    let ids = kept_ids(conn, story_id, &current, &parked, &matched)?;
+    apply(conn, story_id, &current, &parked, &matched.from)?;
+    for (entry, id) in entries.iter_mut().zip(ids) {
+        entry.id = id;
+    }
+    Ok(entries)
+}
+
+/// The id of the old scene each new one continues. Content matches and matches that carry media decide first: the id
+/// goes where the media goes. A match by place alone with no media is not trusted, as deleting a scene shifts the
+/// places. Such scenes and the unmatched ones are paired in order where neighbouring content matches enclose as many
+/// of them as old scenes still free. At an end of the list, with only one such neighbour or none, a scene can only
+/// keep the id of the place it has. Everything else gets a new id. An old scene with media is never handed out this
+/// way: its rows are put away under its id, and giving the id to a scene without them would keep an undo from
+/// bringing them back.
+fn kept_ids(
+    conn: &Connection,
+    story_id: i64,
+    current: &[Stored],
+    parked: &[Stored],
+    matched: &Matches,
+) -> Result<Vec<Option<i64>>, AppError> {
+    let mut trusted = matched.from.clone();
+    for &index in &matched.in_place {
+        if let Some(position) = trusted[index]
+            && !has_rows(conn, story_id, position)?
+        {
+            trusted[index] = None;
+        }
+    }
+    let mut ids: Vec<Option<i64>> = Vec::with_capacity(trusted.len());
+    for from in &trusted {
+        let id = from
+            .and_then(|from| {
+                current
+                    .iter()
+                    .chain(parked)
+                    .find(|old| old.position == from)
+            })
+            .and_then(|old| old.id)
+            // Two scenes can never share an id.
+            .filter(|id| !ids.contains(&Some(*id)));
+        ids.push(id);
+    }
+    // (new index, old position) of the content matches, closed by the end of both lists.
+    let anchors = trusted
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !matched.in_place.contains(index))
+        .filter_map(|(index, from)| from.filter(|from| *from >= 0).map(|from| (index, from)))
+        .chain([(trusted.len(), i64::MAX)]);
+    let (mut start, mut low) = (0, -1);
+    for (end, high) in anchors {
+        let new_left: Vec<usize> = (start..end)
+            .filter(|index| trusted[*index].is_none())
+            .collect();
+        let old_left: Vec<&Stored> = current
+            .iter()
+            .filter(|old| old.position > low && old.position < high)
+            .filter(|old| !trusted.contains(&Some(old.position)) && !ids.contains(&old.id))
+            .collect();
+        let enclosed = low >= 0 && high < i64::MAX;
+        (start, low) = (end + 1, high);
+        if new_left.len() != old_left.len() {
+            continue;
+        }
+        for (index, old) in new_left.into_iter().zip(old_left) {
+            if (enclosed || old.position == index as i64)
+                && !has_rows(conn, story_id, old.position)?
+            {
+                ids[index] = old.id;
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// `matched` holds, for every new position, the old position whose rows go there. Rows of scenes nothing

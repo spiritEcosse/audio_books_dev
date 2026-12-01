@@ -70,28 +70,18 @@ fn selected_model(conn: &Connection) -> Result<String, AppError> {
         .unwrap_or_else(|| claude::DEFAULT_MODEL.to_owned()))
 }
 
-const REVISION_PREVIEW_CHARS: usize = 120;
-
 #[derive(serde::Serialize)]
 struct RevisionDto {
     id: i64,
-    kind: String,
     created_at: String,
     summary: String,
 }
 
 fn revision_summary(revision: &db::Revision) -> String {
-    if revision.kind == actions::KIND_SCENES {
-        let count = serde_json::from_str::<Vec<serde_json::Value>>(&revision.payload)
-            .map(|scenes| scenes.len())
-            .unwrap_or(0);
-        return format!("{count} сцен");
-    }
-    revision
-        .payload
-        .chars()
-        .take(REVISION_PREVIEW_CHARS)
-        .collect()
+    let count = serde_json::from_str::<Vec<serde_json::Value>>(&revision.payload)
+        .map(|scenes| scenes.len())
+        .unwrap_or(0);
+    format!("{count} сцен")
 }
 
 #[derive(serde::Serialize)]
@@ -237,27 +227,12 @@ fn set_model(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
 }
 
 #[tauri::command]
-fn accept_proposal(state: State<'_, AppState>, message_id: i64) -> Result<StoryDetail, AppError> {
-    let conn = state.conn()?;
-    let story_id = actions::accept_proposal(&conn, message_id)?;
-    load_detail(&conn, story_id)
-}
-
-#[tauri::command]
-fn reject_proposal(state: State<'_, AppState>, message_id: i64) -> Result<StoryDetail, AppError> {
-    let conn = state.conn()?;
-    let story_id = actions::reject_proposal(&conn, message_id)?;
-    load_detail(&conn, story_id)
-}
-
-#[tauri::command]
 fn list_revisions(state: State<'_, AppState>, story_id: i64) -> Result<Vec<RevisionDto>, AppError> {
     Ok(db::list_revisions(&*state.conn()?, story_id)?
         .into_iter()
         .map(|r| RevisionDto {
             summary: revision_summary(&r),
             id: r.id,
-            kind: r.kind,
             created_at: r.created_at,
         })
         .collect())
@@ -268,6 +243,26 @@ fn restore_revision(state: State<'_, AppState>, revision_id: i64) -> Result<Stor
     let mut conn = state.conn()?;
     let story_id = actions::restore_revision(&mut conn, revision_id)?;
     load_detail(&conn, story_id)
+}
+
+#[tauri::command]
+fn list_scene_versions(
+    state: State<'_, AppState>,
+    story_id: i64,
+    scene_id: i64,
+) -> Result<Vec<db::SceneVersion>, AppError> {
+    db::list_scene_versions(&*state.conn()?, story_id, scene_id)
+}
+
+#[tauri::command]
+fn restore_scene_version(
+    state: State<'_, AppState>,
+    id: i64,
+    version_id: i64,
+) -> Result<StoryDetail, AppError> {
+    let mut conn = state.conn()?;
+    actions::restore_scene_version(&mut conn, id, version_id)?;
+    load_detail(&conn, id)
 }
 
 #[tauri::command]
@@ -1099,10 +1094,7 @@ async fn send_message(
     if let Some(new_scenes) = &turn.scenes {
         actions::apply_scenes(&mut conn, id, new_scenes)?;
     }
-    let reply = db::add_message(&conn, id, "assistant", &turn.reply, turn.scenes.is_some())?;
-    if let Some(story_text) = &turn.story_text {
-        db::add_proposal(&conn, reply.id, story_text)?;
-    }
+    db::add_message(&conn, id, "assistant", &turn.reply, turn.scenes.is_some())?;
     db::delete_notes(&conn, &note_ids)?;
     load_detail(&conn, id)
 }
@@ -1141,10 +1133,10 @@ pub fn run() {
             set_story_settings,
             set_model,
             send_message,
-            accept_proposal,
-            reject_proposal,
             list_revisions,
             restore_revision,
+            list_scene_versions,
+            restore_scene_version,
             insert_scene,
             delete_scene,
             move_scene,

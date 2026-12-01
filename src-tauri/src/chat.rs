@@ -10,19 +10,21 @@ use crate::profiles::Profile;
 
 const BASE_SYSTEM_PROMPT: &str = "You are the editing assistant inside an audiobook video app. \
 The user chats with you about one story. A story is split into scenes for an illustrated, \
-narrated video: each scene's \"text\" is a consecutive passage read aloud (about 20-60 seconds), \
-in the story's original order and wording unless the user asks to change it; \"image_prompt\" is \
-a vivid English description of one still image for the scene. \
+narrated video: each scene's \"text\" is a consecutive passage read aloud (about 20-60 seconds); \
+\"image_prompt\" is a vivid English description of one still image for the scene. \
+While a story has no scenes, <story> holds its source text: the first split creates the scenes from it, \
+in its original order and wording unless the user asks to change it. \
+Once there are scenes, current_scenes IS the story text (the scene texts in order) and the source is no longer \
+shown; when the user asks to rewrite or edit the story, return the changed scenes, and keep every scene you \
+do not need to change exactly as it is. \
 Reply language: match the user's language. \
 ALWAYS reply with ONLY one JSON object, no code fences, no text around it, with these keys: \
 \"reply\" (your message to the user), \
 \"scenes\" (null when scenes stay as they are, otherwise the COMPLETE new list \
-[{\"text\": \"...\", \"image_prompt\": \"...\"}, ...] whenever you create or change any), \
-\"story_text\" (null normally; only when the user asks you to rewrite or edit the story text \
-itself, the COMPLETE new story text — the user must confirm it before it is saved). \
-You cannot touch files; the app applies \"scenes\" and, after confirmation, \"story_text\" for you. \
+[{\"text\": \"...\", \"image_prompt\": \"...\"}, ...] whenever you create or change any). \
+You cannot touch files; the app applies \"scenes\" for you. \
 The app may prepend <app_notes> to a user message to tell you what the user did outside the chat \
-(accepted or rejected a proposal, restored an older version, edited the scenes by hand); treat them as facts. \
+(restored an older version, edited the scenes by hand); treat them as facts. \
 A scene with empty fields is one the user added to fill in later: keep it unless they ask otherwise.";
 
 const AUDIENCE_GUIDE: &str = include_str!("../prompts/audience.md");
@@ -53,14 +55,11 @@ struct Envelope {
     reply: String,
     #[serde(default)]
     scenes: Option<Vec<NewScene>>,
-    #[serde(default)]
-    story_text: Option<String>,
 }
 
 pub struct Turn {
     pub reply: String,
     pub scenes: Option<Vec<NewScene>>,
-    pub story_text: Option<String>,
     pub session_id: Option<String>,
 }
 
@@ -75,7 +74,6 @@ pub fn parse_envelope(text: &str) -> ParsedReply {
         Ok(envelope) => ParsedReply {
             reply: envelope.reply,
             scenes: envelope.scenes.filter(|scenes| !scenes.is_empty()),
-            story_text: envelope.story_text.filter(|t| !t.trim().is_empty()),
         },
         Err(_) => ParsedReply::plain(text),
     }
@@ -84,7 +82,6 @@ pub fn parse_envelope(text: &str) -> ParsedReply {
 pub struct ParsedReply {
     pub reply: String,
     pub scenes: Option<Vec<NewScene>>,
-    pub story_text: Option<String>,
 }
 
 impl ParsedReply {
@@ -92,7 +89,6 @@ impl ParsedReply {
         Self {
             reply: text.trim().to_owned(),
             scenes: None,
-            story_text: None,
         }
     }
 }
@@ -118,14 +114,18 @@ fn state_block(
             .map(|s| json!({ "text": s.text, "image_prompt": s.image_prompt }))
             .collect::<Vec<_>>()
     );
+    // The source is the story's text only until there are scenes.
+    let story_block = if scenes.is_empty() {
+        format!(
+            "<story title=\"{}\">\n{}\n</story>",
+            story.title, story.text
+        )
+    } else {
+        format!("<story title=\"{}\"/>", story.title)
+    };
     format!(
-        "<story_settings audience=\"{}\" target_minutes=\"{}\" profile=\"{}\"/>\n<story title=\"{}\">\n{}\n</story>\n<current_scenes>\n{}\n</current_scenes>",
-        settings.age_group,
-        settings.target_minutes,
-        profile.label,
-        story.title,
-        story.text,
-        scenes_json
+        "<story_settings audience=\"{}\" target_minutes=\"{}\" profile=\"{}\"/>\n{story_block}\n<current_scenes>\n{}\n</current_scenes>",
+        settings.age_group, settings.target_minutes, profile.label, scenes_json
     )
 }
 
@@ -191,7 +191,6 @@ pub fn run_turn(input: &TurnInput<'_>) -> Result<Turn, AppError> {
     Ok(Turn {
         reply: parsed.reply,
         scenes: parsed.scenes,
-        story_text: parsed.story_text,
         session_id: reply.session_id,
     })
 }
@@ -220,7 +219,8 @@ mod tests {
     #[test]
     fn system_prompt_contains_protocol_audience_rules_and_profile() {
         let prompt = system_prompt(&profile("PROFILE-BODY"));
-        assert!(prompt.contains("\"story_text\""));
+        assert!(prompt.contains("\"scenes\""));
+        assert!(!prompt.contains("story_text") && !prompt.contains("proposal"));
         assert!(prompt.contains("AUDIENCE AND LENGTH"));
         assert!(prompt.ends_with("PROFILE-BODY"));
     }
@@ -237,7 +237,7 @@ mod tests {
     fn parses_reply_with_null_scenes() {
         let parsed = parse_envelope(r#"{"reply":"Ок","scenes":null}"#);
         assert_eq!(parsed.reply, "Ок");
-        assert!(parsed.scenes.is_none() && parsed.story_text.is_none());
+        assert!(parsed.scenes.is_none());
     }
 
     #[test]
@@ -260,11 +260,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_proposed_story_text_and_ignores_blank_one() {
-        let with = parse_envelope(r#"{"reply":"r","scenes":null,"story_text":"New text"}"#);
-        assert_eq!(with.story_text.as_deref(), Some("New text"));
-        let blank = parse_envelope(r#"{"reply":"r","story_text":"  "}"#);
-        assert!(blank.story_text.is_none());
+    fn a_story_text_key_from_an_old_habit_is_ignored() {
+        let parsed = parse_envelope(
+            r#"{"reply":"r","scenes":[{"text":"A","image_prompt":"b"}],"story_text":"New text"}"#,
+        );
+        assert_eq!(parsed.reply, "r");
+        assert_eq!(parsed.scenes.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_source_is_sent_only_while_there_are_no_scenes() {
+        let story = Story {
+            id: 1,
+            title: "T".into(),
+            text: "SOURCE".into(),
+        };
+        let scene = Scene {
+            id: 1,
+            position: 0,
+            text: "LIVING".into(),
+            image_prompt: "p".into(),
+        };
+        let (settings, profile) = (settings(), profile("x"));
+
+        let before = state_block(&story, &[], &settings, &profile);
+        let after = state_block(&story, &[scene], &settings, &profile);
+
+        assert!(before.contains("SOURCE"));
+        assert!(after.contains("LIVING") && !after.contains("SOURCE"));
     }
 
     #[test]
@@ -288,7 +311,6 @@ mod tests {
             role: "user".into(),
             content: "earlier".into(),
             scenes_changed: false,
-            proposal: None,
         }];
         let (settings, profile) = (settings(), profile("x"));
         let input = TurnInput {

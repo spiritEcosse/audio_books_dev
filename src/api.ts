@@ -13,24 +13,26 @@ export interface Scene {
   image_prompt: string;
 }
 
-export interface Proposal {
-  text: string;
-  state: "pending" | "accepted" | "rejected";
-}
-
 export interface Message {
   id: number;
   role: "user" | "assistant";
   content: string;
   scenes_changed: boolean;
-  proposal: Proposal | null;
 }
 
+/** An earlier version of the scene list. */
 export interface Revision {
   id: number;
-  kind: "story_text" | "scenes";
   created_at: string;
   summary: string;
+}
+
+/** What one scene said before a change. */
+export interface SceneVersion {
+  id: number;
+  text: string;
+  image_prompt: string;
+  created_at: string;
 }
 
 export type AgeGroup = "up_to_5" | "up_to_10" | "up_to_15" | "adult";
@@ -254,10 +256,6 @@ export const api = {
     }),
   getModels: () => invoke<ModelsInfo>("get_models"),
   setModel: (id: string) => invoke<void>("set_model", { id }),
-  acceptProposal: (messageId: number) =>
-    invoke<StoryDetail>("accept_proposal", { messageId }),
-  rejectProposal: (messageId: number) =>
-    invoke<StoryDetail>("reject_proposal", { messageId }),
   insertScene: (id: number, afterSceneId: number) =>
     invoke<InsertedScene>("insert_scene", { id, afterSceneId }),
   deleteScene: (id: number, sceneId: number) => invoke<DeletedScene>("delete_scene", { id, sceneId }),
@@ -269,6 +267,11 @@ export const api = {
   listRevisions: (storyId: number) => invoke<Revision[]>("list_revisions", { storyId }),
   restoreRevision: (revisionId: number) =>
     invoke<StoryDetail>("restore_revision", { revisionId }),
+  /** Newest first. */
+  listSceneVersions: (storyId: number, sceneId: number) =>
+    invoke<SceneVersion[]>("list_scene_versions", { storyId, sceneId }),
+  restoreSceneVersion: (storyId: number, versionId: number) =>
+    invoke<StoryDetail>("restore_scene_version", { id: storyId, versionId }),
   getMedia: (storyId: number) => invoke<MediaInfo>("get_media", { storyId }),
   setImageModel: (storyId: number, modelId: string) =>
     invoke<MediaInfo>("set_image_model", { storyId, modelId }),

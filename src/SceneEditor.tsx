@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Scene } from "./api";
-import { type Draft, draftOutdated } from "./sceneEdit";
+import { type Draft, draftOutdated, promptEdited } from "./sceneEdit";
 
 /** Lets the card start opening: a field in a still hidden card cannot take the keyboard. */
 const FOCUS_DELAY_MS = 60;
@@ -8,6 +8,8 @@ const FOCUS_DELAY_MS = 60;
 interface Props {
   scene: Scene;
   draft: Draft;
+  /** The "Сцены" switch: the image prompt is edited only with it on. */
+  withMedia: boolean;
   saveLocked: boolean;
   /** Editing has just begun, so the text field takes the keyboard. */
   focusNow: boolean;
@@ -17,8 +19,8 @@ interface Props {
   onSave: () => void;
 }
 
-/** Typing a scene by hand: the narrated text and the image prompt. */
-export function SceneEditor({ scene, draft, saveLocked, focusNow, onFocused, onChange, onSave }: Props) {
+/** Typing a scene by hand: the narrated text and, with the "Сцены" switch on, the image prompt. */
+export function SceneEditor({ scene, draft, withMedia, saveLocked, focusNow, onFocused, onChange, onSave }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!focusNow) return;
@@ -40,16 +42,24 @@ export function SceneEditor({ scene, draft, saveLocked, focusNow, onFocused, onC
           onChange={(e) => onChange({ ...draft, text: e.target.value })}
         />
       </label>
-      <label className="field">
-        Промпт картинки (на английском)
-        <textarea
-          rows={4}
-          lang="en"
-          value={draft.imagePrompt}
-          onChange={(e) => onChange({ ...draft, imagePrompt: e.target.value })}
-        />
-      </label>
-      {draftOutdated(draft, scene) && (
+      {withMedia ? (
+        <label className="field">
+          Промпт картинки (на английском)
+          <textarea
+            rows={4}
+            lang="en"
+            value={draft.imagePrompt}
+            onChange={(e) => onChange({ ...draft, imagePrompt: e.target.value })}
+          />
+        </label>
+      ) : (
+        promptEdited(draft) && (
+          <p className="warning small" role="status">
+            Промпт картинки тоже изменён: «Сохранить» запишет и его. Чтобы увидеть, включите «Сцены».
+          </p>
+        )
+      )}
+      {draftOutdated(draft, scene, withMedia) && (
         <p className="warning small" role="status">
           Сцена изменилась, пока вы редактировали: «Сохранить» заменит новую версию.
         </p>

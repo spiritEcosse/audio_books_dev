@@ -248,9 +248,6 @@ export default function App() {
       await reloadStories();
     });
 
-  const applyDetail = (action: () => Promise<StoryDetail>) =>
-    run(async () => showDetail(await action()));
-
   const send = async (text: string) => {
     if (selectedId === null) return;
     const storyId = selectedId;
@@ -411,7 +408,7 @@ export default function App() {
                 footer={
                   <>
                     <details className="panel">
-                      <summary>Текст истории</summary>
+                      <summary>Исходный текст</summary>
                       <p className="source-text">{detail.story.text}</p>
                     </details>
                     {revisions}
@@ -480,8 +477,6 @@ export default function App() {
             pendingText={unsavedText(pendingMessage, detail.messages)}
             busy={busy}
             onSend={send}
-            onAccept={(id) => void applyDetail(() => api.acceptProposal(id))}
-            onReject={(id) => void applyDetail(() => api.rejectProposal(id))}
           />
         ) : (
           <p className="placeholder muted">Выберите историю.</p>

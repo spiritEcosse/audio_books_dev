@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Revision } from "./api";
+import { formatTime } from "./historyRules";
 
 interface Props {
   storyId: number;
@@ -8,12 +9,6 @@ interface Props {
   /** Why restoring is off right now; null when it is on. */
   lockReason: string | null;
   onRestore: (revisionId: number) => void;
-}
-
-const KIND_LABEL = { story_text: "Текст истории", scenes: "Сцены" } as const;
-
-function formatTime(sqliteUtc: string): string {
-  return new Date(`${sqliteUtc.replace(" ", "T")}Z`).toLocaleString();
 }
 
 export function Revisions({ storyId, refreshKey, lockReason, onRestore }: Props) {
@@ -32,15 +27,14 @@ export function Revisions({ storyId, refreshKey, lockReason, onRestore }: Props)
 
   return (
     <details className="revisions">
-      <summary>Версии ({items.length})</summary>
+      <summary>Версии списка сцен ({items.length})</summary>
       {items.length === 0 ? (
-        <p className="muted">Пока нет. Версия сохраняется перед каждой заменой текста или сцен.</p>
+        <p className="muted">Пока нет. Версия сохраняется перед каждым изменением списка сцен.</p>
       ) : (
         <ul>
           {items.map((r) => (
             <li key={r.id}>
               <div>
-                <strong>{KIND_LABEL[r.kind]}</strong>{" "}
                 <span className="muted">{formatTime(r.created_at)}</span>
                 <div className="rev-summary">{r.summary}</div>
               </div>
