@@ -1,7 +1,11 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
+#[cfg(test)]
 use crate::scene_moves;
 
 const SCHEMA: &str = "
@@ -162,6 +166,21 @@ pub struct Message {
     pub role: String,
     pub content: String,
     pub scenes_changed: bool,
+    /// What a reply did to the scenes. Messages of older builds have none.
+    pub changes: Option<SceneChanges>,
+    /// The reply was not applied; `content` says why.
+    pub rejected: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneChanges {
+    pub edited: Vec<i64>,
+    pub added: Vec<i64>,
+    pub moved: Vec<i64>,
+    /// Numbers the deleted scenes had before the reply.
+    pub removed: Vec<i64>,
+    /// Restoring this revision undoes the reply. Listed only while the scenes are still what the reply left.
+    pub undo_revision_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +230,9 @@ pub const REVISION_KIND_SCENES: &str = "scenes";
 
 /// `settings` key: what builds with the old chat protocol left for Claude has been dropped.
 const SINGLE_TEXT_UPGRADE_KEY: &str = "single_text_upgrade";
+
+/// `settings` key: the sessions of builds that took only complete scene lists have been dropped.
+const SCENE_CHANGES_UPGRADE_KEY: &str = "scene_changes_upgrade";
 
 /// How the notes of those builds about proposals and restored story texts begin.
 const OBSOLETE_NOTE_STARTS: [&str; 3] = [
@@ -276,7 +298,12 @@ pub fn init(conn: &Connection) -> Result<(), AppError> {
     ensure_column(conn, "scene_assets", "file_voice_id", "TEXT")?;
     ensure_column(conn, "parked_scenes", "scene_id", "INTEGER")?;
     ensure_column(conn, "pending_notes", "kind", "TEXT")?;
+    ensure_column(conn, "messages", "changes", "TEXT")?;
+    // Fingerprint of the scenes as the reply left them (`scenes_fingerprint`).
+    ensure_column(conn, "messages", "scenes_after", "TEXT")?;
+    ensure_column(conn, "messages", "rejected", "INTEGER")?;
     drop_old_protocol_leftovers(conn)?;
+    drop_full_list_sessions(conn)?;
     Ok(())
 }
 
@@ -295,6 +322,19 @@ fn drop_old_protocol_leftovers(conn: &Connection) -> Result<(), AppError> {
         )?;
     }
     set_setting(&tx, SINGLE_TEXT_UPGRADE_KEY, "done")?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Once per database: forgets the Claude sessions, as a resumed one keeps its old system prompt, which asks for
+/// the complete scene list.
+fn drop_full_list_sessions(conn: &Connection) -> Result<(), AppError> {
+    if get_setting(conn, SCENE_CHANGES_UPGRADE_KEY)?.is_some() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM chat_sessions", [])?;
+    set_setting(&tx, SCENE_CHANGES_UPGRADE_KEY, "done")?;
     tx.commit()?;
     Ok(())
 }
@@ -359,8 +399,30 @@ pub fn list_scenes(conn: &Connection, story_id: i64) -> Result<Vec<Scene>, AppEr
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// The scenes in the shape lists are edited and snapshotted in.
+pub fn scene_entries(conn: &Connection, story_id: i64) -> Result<Vec<SceneEntry>, AppError> {
+    Ok(list_scenes(conn, story_id)?
+        .into_iter()
+        .map(|s| SceneEntry {
+            id: Some(s.id),
+            scene: NewScene {
+                text: s.text,
+                image_prompt: s.image_prompt,
+            },
+        })
+        .collect())
+}
+
+/// Tells whether two scene lists are the same: ids, order, texts and prompts.
+fn scenes_fingerprint(scenes: &[SceneEntry]) -> Result<String, AppError> {
+    let json = serde_json::to_vec(scenes)
+        .map_err(|e| AppError::new(format!("cannot fingerprint scenes: {e}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(json)))
+}
+
 /// Atomically replaces all scenes of a story with a list that has no ids (Claude's). Each scene's media moves with
-/// it, and a scene that continues an old one keeps its id.
+/// it, and a scene that continues an old one keeps its id. Tests set scenes up with it.
+#[cfg(test)]
 pub fn replace_scenes(
     conn: &mut Connection,
     story_id: i64,
@@ -463,35 +525,69 @@ pub fn get_scene_version(
     .map_err(|_| AppError::new(format!("scene version {id} not found")))
 }
 
+/// Saves a chat message and returns its id.
 pub fn add_message(
     conn: &Connection,
     story_id: i64,
     role: &str,
     content: &str,
     scenes_changed: bool,
-) -> Result<Message, AppError> {
+) -> Result<i64, AppError> {
     conn.execute(
         "INSERT INTO messages (story_id, role, content, scenes_changed) VALUES (?1, ?2, ?3, ?4)",
         params![story_id, role, content, scenes_changed],
     )?;
-    Ok(Message {
-        id: conn.last_insert_rowid(),
-        role: role.to_string(),
-        content: content.to_string(),
-        scenes_changed,
-    })
+    Ok(conn.last_insert_rowid())
+}
+
+/// Records what a reply did to the scenes; `after` is the list it left.
+pub fn set_message_changes(
+    conn: &Connection,
+    message_id: i64,
+    changes: &SceneChanges,
+    after: &[SceneEntry],
+) -> Result<(), AppError> {
+    let json = serde_json::to_string(changes)
+        .map_err(|e| AppError::new(format!("cannot save the changes: {e}")))?;
+    conn.execute(
+        "UPDATE messages SET changes = ?2, scenes_after = ?3 WHERE id = ?1",
+        params![message_id, json, scenes_fingerprint(after)?],
+    )?;
+    Ok(())
+}
+
+pub fn set_message_rejected(conn: &Connection, message_id: i64) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE messages SET rejected = 1 WHERE id = ?1",
+        [message_id],
+    )?;
+    Ok(())
 }
 
 pub fn list_messages(conn: &Connection, story_id: i64) -> Result<Vec<Message>, AppError> {
+    let now = scenes_fingerprint(&scene_entries(conn, story_id)?)?;
     let mut stmt = conn.prepare(
-        "SELECT id, role, content, scenes_changed FROM messages WHERE story_id = ?1 ORDER BY id",
+        "SELECT id, role, content, scenes_changed, changes, scenes_after, COALESCE(rejected, 0)
+         FROM messages WHERE story_id = ?1 ORDER BY id",
     )?;
     let rows = stmt.query_map([story_id], |row| {
+        let saved: Option<String> = row.get(4)?;
+        let after: Option<String> = row.get(5)?;
+        // Unreadable changes are only not shown: the chat itself stays usable.
+        let mut changes: Option<SceneChanges> =
+            saved.and_then(|json| serde_json::from_str(&json).ok());
+        if let Some(changes) = &mut changes
+            && after.as_ref() != Some(&now)
+        {
+            changes.undo_revision_id = None;
+        }
         Ok(Message {
             id: row.get(0)?,
             role: row.get(1)?,
             content: row.get(2)?,
             scenes_changed: row.get(3)?,
+            changes,
+            rejected: row.get(6)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -542,8 +638,7 @@ pub fn get_revision(conn: &Connection, id: i64) -> Result<Revision, AppError> {
     .map_err(|_| AppError::new(format!("revision {id} not found")))
 }
 
-/// A note of no particular kind. Only older builds wrote these; tests stand in for them.
-#[cfg(test)]
+/// A note that stays until a chat turn has sent it; nothing replaces it.
 pub fn add_note(conn: &Connection, story_id: i64, text: &str) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO pending_notes (story_id, text) VALUES (?1, ?2)",
@@ -930,5 +1025,39 @@ mod tests {
         set_session(&conn, story.id, "s1").unwrap();
         delete_session(&conn, story.id).unwrap();
         assert_eq!(get_session(&conn, story.id).unwrap(), None);
+    }
+
+    #[test]
+    fn messages_of_an_older_build_survive_the_upgrade() {
+        let conn = memory_db();
+        let story = create_story(&conn, "A", "t").unwrap();
+        add_message(&conn, story.id, "assistant", "old", true).unwrap();
+        set_session(&conn, story.id, "full list prompt").unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages DROP COLUMN changes;
+             ALTER TABLE messages DROP COLUMN scenes_after;
+             ALTER TABLE messages DROP COLUMN rejected;",
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            [SCENE_CHANGES_UPGRADE_KEY],
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let messages = list_messages(&conn, story.id).unwrap();
+        assert_eq!(messages[0].content, "old");
+        assert!(messages[0].scenes_changed && !messages[0].rejected);
+        assert_eq!(messages[0].changes, None);
+        assert_eq!(get_session(&conn, story.id).unwrap(), None);
+
+        set_session(&conn, story.id, "new").unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            get_session(&conn, story.id).unwrap().as_deref(),
+            Some("new")
+        );
     }
 }

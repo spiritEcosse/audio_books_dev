@@ -11,6 +11,7 @@ mod loudness;
 mod media;
 mod media_queue;
 mod profiles;
+mod scene_changes;
 mod scene_moves;
 mod stats;
 mod subtitles;
@@ -1041,11 +1042,13 @@ fn clear_scene_reference(
 
 /// One chat turn: saves the user message, asks Claude (resuming its session), applies any
 /// scene changes and saves the answer. On failure the user message stays saved.
+/// `open_scene_id` is the scene the user has open; an id that is no scene of the story is ignored.
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
     id: i64,
     text: String,
+    open_scene_id: Option<i64>,
 ) -> Result<StoryDetail, AppError> {
     let text = text.trim().to_owned();
     if text.is_empty() {
@@ -1068,6 +1071,10 @@ async fn send_message(
     let note_ids: Vec<i64> = notes.iter().map(|n| n.id).collect();
     let note_texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
     let prompt_text = chat::with_notes(&note_texts, &text);
+    let open_scene = open_scene_id
+        .and_then(|open| scenes.iter().position(|scene| scene.id == open))
+        .map(|index| index + 1);
+    let shown = scenes.clone();
 
     let workspace = state.workspace.clone();
     let profile = profiles::resolve(&state.profiles_dir(), &settings.profile);
@@ -1082,6 +1089,7 @@ async fn send_message(
             session_id: session_id.as_deref(),
             model: &model,
             user_text: &prompt_text,
+            open_scene,
         })
     })
     .await
@@ -1091,11 +1099,14 @@ async fn send_message(
     if let Some(session_id) = &turn.session_id {
         db::set_session(&conn, id, session_id)?;
     }
-    if let Some(new_scenes) = &turn.scenes {
-        actions::apply_scenes(&mut conn, id, new_scenes)?;
+    if let Err(err) =
+        actions::finish_turn(&mut conn, id, &shown, &note_ids, &turn.reply, &turn.update)
+    {
+        // Claude's session now believes its changes were made, and its next numbers would name other scenes. The
+        // error that matters is the first one, so a failure to forget the session is not reported over it.
+        let _ = db::delete_session(&conn, id);
+        return Err(err);
     }
-    db::add_message(&conn, id, "assistant", &turn.reply, turn.scenes.is_some())?;
-    db::delete_notes(&conn, &note_ids)?;
     load_detail(&conn, id)
 }
 

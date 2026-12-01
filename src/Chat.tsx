@@ -1,14 +1,71 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { Message } from "./api";
+import type { Message, Scene } from "./api";
+import { changeLine } from "./sceneChanges";
 
 interface Props {
   messages: readonly Message[];
   pendingText: string | null;
   busy: boolean;
   onSend: (text: string) => Promise<void>;
+  scenes: readonly Scene[];
+  /** The scene sent along with the next message; null: the message is about the whole story. */
+  openSceneId: number | null;
+  onCloseScene: () => void;
+  onOpenScene: (sceneId: number) => void;
+  /** Why undoing is off right now; null when it is on. */
+  lockReason: string | null;
+  onUndo: (revisionId: number) => void;
 }
 
-export function Chat({ messages, pendingText, busy, onSend }: Props) {
+type ChangeProps = Pick<Props, "scenes" | "onOpenScene" | "lockReason" | "onUndo"> & { message: Message };
+
+/** What a reply did to the scenes, with the way to see and to undo it. */
+function Changes({ message, scenes, onOpenScene, lockReason, onUndo }: ChangeProps) {
+  const { changes } = message;
+  if (!changes) return message.scenes_changed ? <span className="badge">сцены обновлены</span> : null;
+  const line = changeLine(changes, scenes);
+  const undoId = changes.undo_revision_id;
+  if (line.length === 0 && !message.scenes_changed) return null;
+  return (
+    <p className="changes">
+      {line.length === 0
+        ? "сцены обновлены"
+        : line.map((part, index) =>
+            typeof part === "string" ? (
+              part
+            ) : (
+              <button
+                key={index}
+                type="button"
+                className="scene-link"
+                aria-label={`Открыть сцену ${part.number}`}
+                onClick={() => onOpenScene(part.id)}
+              >
+                {part.number}
+              </button>
+            ),
+          )}
+      {undoId !== null && (
+        <>
+          {" · "}
+          <button
+            type="button"
+            className="linklike"
+            disabled={lockReason !== null}
+            title={lockReason ?? undefined}
+            onClick={() => onUndo(undoId)}
+          >
+            Отменить
+          </button>
+        </>
+      )}
+    </p>
+  );
+}
+
+export function Chat(props: Props) {
+  const { messages, pendingText, busy, onSend } = props;
+  const openScene = props.scenes.find((scene) => scene.id === props.openSceneId);
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -39,12 +96,24 @@ export function Chat({ messages, pendingText, busy, onSend }: Props) {
             Напишите Claude, например: «Разбей историю на сцены» или «Сделай третью сцену короче».
           </p>
         )}
-        {messages.map((m) => (
-          <div key={m.id} className={`bubble ${m.role}`}>
-            <p>{m.content}</p>
-            {m.scenes_changed && <span className="badge">сцены обновлены</span>}
-          </div>
-        ))}
+        {messages.map((m) =>
+          m.rejected ? (
+            <p key={m.id} className="bubble rejected">
+              {m.content}
+            </p>
+          ) : (
+            <div key={m.id} className={`bubble ${m.role}`}>
+              <p>{m.content}</p>
+              <Changes
+                message={m}
+                scenes={props.scenes}
+                onOpenScene={props.onOpenScene}
+                lockReason={props.lockReason}
+                onUndo={props.onUndo}
+              />
+            </div>
+          ),
+        )}
         {pendingText && (
           <div className="bubble user">
             <p>{pendingText}</p>
@@ -54,6 +123,19 @@ export function Chat({ messages, pendingText, busy, onSend }: Props) {
         <div ref={endRef} />
       </div>
       <div className="chat-input">
+        {openScene && (
+          <div className="open-scene">
+            <span>Открыта сцена {openScene.position + 1}</span>
+            <button
+              type="button"
+              aria-label="Убрать открытую сцену из сообщения"
+              title="Убрать открытую сцену из сообщения"
+              onClick={props.onCloseScene}
+            >
+              ×
+            </button>
+          </div>
+        )}
         <textarea
           rows={3}
           aria-label="Сообщение Claude"

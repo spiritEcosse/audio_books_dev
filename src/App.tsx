@@ -6,6 +6,8 @@ import { MediaGate } from "./mediaGate";
 import { Modal } from "./Modal";
 import { ModelPicker } from "./ModelPicker";
 import { Revisions } from "./Revisions";
+import { type Cards, NO_CARDS, dismissCurrent, keptCards } from "./sceneCards";
+import { changedByReply, unseenMarks, withMarks } from "./sceneChanges";
 import { type Draft, type DraftStore, followScenes, remapMedia, sceneLockReason, withDraft } from "./sceneEdit";
 import { SceneList, type SceneChange, type SceneFocus } from "./SceneList";
 import { StoryForm } from "./StoryForm";
@@ -79,6 +81,9 @@ export default function App() {
   const [withMedia, setWithMedia] = useState(false);
   const [storyPanelOpen, setStoryPanelOpen] = useState(false);
   const [focus, setFocus] = useState<SceneFocus | null>(null);
+  const [cards, setCards] = useState<Cards>(NO_CARDS);
+  /** Scenes changed by Claude and not opened since, by story id. Not stored. */
+  const [marks, setMarks] = useState<ReadonlyMap<number, ReadonlySet<number>>>(new Map());
   const [uploadLabel, setUploadLabel] = useState<string | null>(null);
 
   const run = useCallback(async (action: () => Promise<void>) => {
@@ -143,6 +148,7 @@ export default function App() {
 
   useEffect(() => {
     setDetail(null);
+    setCards(NO_CARDS);
     if (selectedId === null) return;
     void run(async () => showDetail(await api.getStory(selectedId)));
   }, [selectedId, run, showDetail]);
@@ -151,6 +157,14 @@ export default function App() {
   useEffect(() => {
     shownRef.current = { storyId: detail?.story.id ?? null, scenes: detail?.scenes ?? [] };
   }, [detail]);
+
+  // Stays the same while the story does. A hand edit can finish after another story was opened.
+  const changeCards = useCallback(
+    (update: (cards: Cards) => Cards) => {
+      if (selectedRef.current === detailStoryId) setCards(update);
+    },
+    [detailStoryId],
+  );
 
   const showMedia = useCallback(
     (info: MediaInfo, stamp: number, scenes: readonly Scene[]) => {
@@ -244,18 +258,23 @@ export default function App() {
       setDraftStore((current) => new Map([...current].filter(([storyId]) => storyId !== id)));
       // The id can be given to a new story.
       setChatErrors((current) => withStoryEntry(current, id, null));
+      setMarks((current) => withStoryEntry(current, id, null));
       if (selectedRef.current === id) select(null);
       await reloadStories();
     });
 
-  const send = async (text: string) => {
+  const send = async (text: string, openSceneId: number | null) => {
     if (selectedId === null) return;
     const storyId = selectedId;
     const afterId = Math.max(0, ...(detail?.messages.map((message) => message.id) ?? []));
     setChatErrors((current) => withStoryEntry(current, storyId, null));
     setPending((current) => withStoryEntry(current, storyId, { text, afterId }));
     try {
-      showDetail(await api.sendMessage(storyId, text));
+      const answered = await api.sendMessage(storyId, text, openSceneId);
+      // Also for a story no longer on screen: its cards are marked when it is opened again.
+      const changed = changedByReply(answered.messages, afterId);
+      setMarks((current) => withMarks(current, storyId, changed));
+      showDetail(answered);
     } catch (err) {
       setChatErrors((current) => withStoryEntry(current, storyId, errorMessage(err)));
       // The user message is saved even when Claude fails, so show what is stored.
@@ -291,6 +310,20 @@ export default function App() {
   });
   const followed = detail ? followScenes(draftStore, detail.story.id, detail.scenes) : draftStore;
   if (followed !== draftStore) setDraftStore(followed);
+  const kept = detail ? keptCards(cards, detail.scenes) : cards;
+  if (kept !== cards) setCards(kept);
+  const openSceneId = detail ? kept.current : null;
+  const marked = detail ? marks.get(detail.story.id) : undefined;
+  if (detail && marked) {
+    // An open card needs no mark, whether it was open when the reply came or has been opened since.
+    const unseen = unseenMarks(marked, kept.opened);
+    if (unseen !== marked) setMarks(withStoryEntry(marks, detail.story.id, unseen));
+  }
+  const restoreRevision = async (revisionId: number) => {
+    const result = await changeScenes(async () => ({ detail: await api.restoreRevision(revisionId) }));
+    // The old text is back, so nothing is left to point out as Claude's.
+    if (result) setMarks((current) => withStoryEntry(current, result.detail.story.id, null));
+  };
   const setDraft = (sceneId: number, draft: Draft | null) => {
     if (!detail) return;
     const { story, scenes } = detail;
@@ -301,7 +334,7 @@ export default function App() {
       storyId={detail.story.id}
       refreshKey={detail}
       lockReason={lockReason}
-      onRestore={(id) => void changeScenes(async () => ({ detail: await api.restoreRevision(id) }))}
+      onRestore={(id) => void restoreRevision(id)}
     />
   );
 
@@ -398,6 +431,10 @@ export default function App() {
                 media={storyMedia}
                 withMedia={withMedia}
                 focus={focus}
+                cards={kept}
+                onCards={changeCards}
+                marked={marked}
+                onRestoreRevision={(id) => void restoreRevision(id)}
                 disabled={mediaLocked}
                 busy={mediaOps}
                 onMediaChange={changeMedia}
@@ -427,7 +464,7 @@ export default function App() {
                       disabled={busy}
                       onClick={() => {
                         setChatOpen(true);
-                        void send(SPLIT_REQUEST);
+                        void send(SPLIT_REQUEST, null);
                       }}
                     >
                       {busy ? "Claude разбивает на сцены…" : "Разбить на сцены"}
@@ -476,7 +513,13 @@ export default function App() {
             messages={detail.messages}
             pendingText={unsavedText(pendingMessage, detail.messages)}
             busy={busy}
-            onSend={send}
+            onSend={(text) => send(text, openSceneId)}
+            scenes={detail.scenes}
+            openSceneId={openSceneId}
+            onCloseScene={() => setCards(dismissCurrent)}
+            onOpenScene={openScene}
+            lockReason={lockReason}
+            onUndo={(id) => void restoreRevision(id)}
           />
         ) : (
           <p className="placeholder muted">Выберите историю.</p>

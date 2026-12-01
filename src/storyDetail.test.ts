@@ -15,6 +15,8 @@ const message = (id: number, role: Message["role"]): Message => ({
   role,
   content: "привет",
   scenes_changed: false,
+  changes: null,
+  rejected: false,
 });
 
 describe("detailToShow", () => {

@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { MediaInfo, SceneAsset } from "./api";
-import { NONE_OPEN, assetMark, cardProgress, groupProblems, isOpen, sceneReadiness, toggleCard } from "./sceneCards";
+import {
+  NONE_OPEN,
+  NO_CARDS,
+  assetMark,
+  cardProgress,
+  dismissCurrent,
+  focusScene,
+  groupProblems,
+  isOpen,
+  keptCards,
+  openAdded,
+  sceneReadiness,
+  toggleAll,
+  toggleCard,
+  toggleScene,
+} from "./sceneCards";
 
 const asset = (extra: Partial<SceneAsset>): SceneAsset => ({
   position: 0,
@@ -60,5 +75,48 @@ describe("scene cards", () => {
   it("groups problems by scene number", () => {
     const scenes = [0, 1].map((position) => ({ id: position, position, text: "", image_prompt: "" }));
     expect(groupProblems(media([]), scenes)).toBe("нет картинки — 1, 2; нет озвучки — 1, 2");
+  });
+});
+
+describe("open scene", () => {
+  it("is the card opened last and goes when that card is closed", () => {
+    const second = toggleScene(toggleScene(NO_CARDS, 1), 2);
+    expect(second.current).toBe(2);
+    expect(toggleScene(second, 2).current).toBeNull();
+  });
+
+  it("is dropped by expanding or collapsing everything", () => {
+    const expanded = toggleAll(toggleScene(NO_CARDS, 1));
+    expect(expanded.current).toBeNull();
+    expect(toggleAll(toggleScene(toggleScene(expanded, 1), 1)).current).toBeNull();
+  });
+
+  it("with everything expanded follows only cards that are opened again", () => {
+    const closed = toggleScene(toggleScene(toggleAll(NO_CARDS), 1), 2);
+    expect(closed.current).toBeNull();
+    const reopened = toggleScene(closed, 1);
+    expect(reopened.current).toBe(1);
+    // Closing another card leaves it.
+    expect(toggleScene(reopened, 3).current).toBe(1);
+  });
+
+  it("stays away after being dismissed until a card is opened", () => {
+    const dismissed = dismissCurrent(toggleScene(NO_CARDS, 1));
+    expect(isOpen(dismissed.opened, 1)).toBe(true);
+    expect(toggleScene(dismissed, 1).current).toBeNull();
+    expect(toggleScene(dismissed, 2).current).toBe(2);
+  });
+
+  it("is set by opening a scene from outside or inserting one", () => {
+    expect(focusScene(3).current).toBe(3);
+    expect(openAdded(NO_CARDS, 4)).toEqual(focusScene(4));
+    const expanded = toggleAll(NO_CARDS);
+    expect(openAdded(expanded, 4)).toEqual({ opened: expanded.opened, current: 4 });
+  });
+
+  it("is dropped with a deleted scene", () => {
+    const cards = focusScene(1);
+    expect(keptCards(cards, [{ id: 1, position: 0, text: "", image_prompt: "" }])).toBe(cards);
+    expect(keptCards(cards, []).current).toBeNull();
   });
 });

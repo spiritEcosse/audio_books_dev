@@ -18,6 +18,21 @@ export interface Message {
   role: "user" | "assistant";
   content: string;
   scenes_changed: boolean;
+  /** What the reply did to the scene list; null for messages without changes and those of older builds. */
+  changes: SceneChanges | null;
+  /** The reply was not applied; `content` says why. */
+  rejected: boolean;
+}
+
+export interface SceneChanges {
+  /** Scene ids, as in `added` and `moved`. */
+  edited: number[];
+  added: number[];
+  moved: number[];
+  /** The numbers, counted from one, that the deleted scenes had before the reply. */
+  removed: number[];
+  /** For `restoreRevision`; null when the reply can no longer be undone. */
+  undo_revision_id: number | null;
 }
 
 /** An earlier version of the scene list. */
@@ -320,6 +335,6 @@ export const api = {
     invoke<MediaInfo>("remove_character", { storyId, characterId }),
   setSceneCharacter: (storyId: number, position: number, characterId: number, included: boolean) =>
     invoke<MediaInfo>("set_scene_character", { storyId, position, characterId, included }),
-  sendMessage: (id: number, text: string) =>
-    invoke<StoryDetail>("send_message", { id, text }),
+  sendMessage: (id: number, text: string, openSceneId: number | null) =>
+    invoke<StoryDetail>("send_message", { id, text, openSceneId }),
 };

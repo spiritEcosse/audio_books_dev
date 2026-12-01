@@ -237,6 +237,8 @@ summary { cursor: pointer; font-weight: 600; }
 .chip.stale { background: #3a2f14; color: var(--amber); }
 .chip.wait { background: #252c47; color: var(--accent-soft); }
 .chip.failed { background: var(--red-bg); color: var(--red); }
+.chip.claude { background: var(--accent-bg); color: var(--accent-soft); border: 1px solid var(--accent-line); }
+.card.changed { border-color: var(--accent-line); }
 .card-body { position: relative; display: flex; flex-wrap: wrap; gap: 20px; padding: 4px 14px 18px; border-top: 1px solid var(--line); }
 .card-column { flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding-top: 12px; }
 .image-column { flex-basis: 260px; max-width: 420px; }
@@ -304,7 +306,14 @@ progress { flex: 1; min-width: 120px; height: 6px; accent-color: var(--accent); 
 .badge { display: block; font-size: 12px; color: var(--green); }
 .chat-input { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .chat-input textarea { resize: none; }
-.chat-input button { align-self: flex-end; }
+.chat-input > button { align-self: flex-end; }
+.bubble.rejected { padding: 8px 10px; border-radius: 10px; background: var(--red-bg); color: var(--red); font-size: 13px; }
+.changes { font-size: 12px; line-height: 2.2; color: var(--green); }
+.changes button.scene-link { min-width: 28px; padding: 3px 8px; border-color: var(--line-strong); border-radius: 12px; background: transparent; color: var(--text); font-size: inherit; font-weight: 400; line-height: 1.4; }
+.changes button.linklike { color: var(--accent); }
+.changes button.linklike:disabled { color: #7d848e; }
+.open-scene { align-self: flex-start; display: flex; align-items: center; gap: 6px; padding: 3px 6px 3px 11px; border-radius: 14px; background: #262b32; font-size: 12px; }
+.open-scene button { padding: 0 6px; border: 0; background: transparent; color: var(--muted); font-size: 15px; font-weight: 400; }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
