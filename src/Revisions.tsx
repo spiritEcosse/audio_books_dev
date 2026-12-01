@@ -5,7 +5,8 @@ interface Props {
   storyId: number;
   /** Changes whenever the story's stored state changes, to re-read the list. */
   refreshKey: unknown;
-  disabled: boolean;
+  /** Why restoring is off right now; null when it is on. */
+  lockReason: string | null;
   onRestore: (revisionId: number) => void;
 }
 
@@ -15,7 +16,7 @@ function formatTime(sqliteUtc: string): string {
   return new Date(`${sqliteUtc.replace(" ", "T")}Z`).toLocaleString();
 }
 
-export function Revisions({ storyId, refreshKey, disabled, onRestore }: Props) {
+export function Revisions({ storyId, refreshKey, lockReason, onRestore }: Props) {
   const [items, setItems] = useState<readonly Revision[]>([]);
 
   useEffect(() => {
@@ -43,7 +44,12 @@ export function Revisions({ storyId, refreshKey, disabled, onRestore }: Props) {
                 <span className="muted">{formatTime(r.created_at)}</span>
                 <div className="rev-summary">{r.summary}</div>
               </div>
-              <button className="secondary" disabled={disabled} onClick={() => onRestore(r.id)}>
+              <button
+                className="secondary"
+                disabled={lockReason !== null}
+                title={lockReason ?? undefined}
+                onClick={() => onRestore(r.id)}
+              >
                 Восстановить
               </button>
             </li>

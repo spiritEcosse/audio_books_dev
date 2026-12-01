@@ -67,6 +67,18 @@ export interface StoryDetail {
   stats: StoryStats;
 }
 
+/** A new scene has empty text and image prompt. */
+export interface InsertedScene {
+  detail: StoryDetail;
+  scene_id: number;
+}
+
+/** `revision_id` brings the scenes back as they were before the deletion. */
+export interface DeletedScene {
+  detail: StoryDetail;
+  revision_id: number;
+}
+
 export type AssetKind = "image" | "audio";
 
 /** Sent as the `export-progress` event while a video export runs. */
@@ -246,6 +258,14 @@ export const api = {
     invoke<StoryDetail>("accept_proposal", { messageId }),
   rejectProposal: (messageId: number) =>
     invoke<StoryDetail>("reject_proposal", { messageId }),
+  insertScene: (id: number, afterSceneId: number) =>
+    invoke<InsertedScene>("insert_scene", { id, afterSceneId }),
+  deleteScene: (id: number, sceneId: number) => invoke<DeletedScene>("delete_scene", { id, sceneId }),
+  /** `to` is the scene's final position, counted from zero. */
+  moveScene: (id: number, sceneId: number, to: number) =>
+    invoke<StoryDetail>("move_scene", { id, sceneId, to }),
+  updateScene: (id: number, sceneId: number, text: string, imagePrompt: string) =>
+    invoke<StoryDetail>("update_scene", { id, sceneId, text, imagePrompt }),
   listRevisions: (storyId: number) => invoke<Revision[]>("list_revisions", { storyId }),
   restoreRevision: (revisionId: number) =>
     invoke<StoryDetail>("restore_revision", { revisionId }),

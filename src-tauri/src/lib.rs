@@ -117,6 +117,19 @@ fn load_detail(conn: &Connection, id: i64) -> Result<StoryDetail, AppError> {
 }
 
 #[derive(serde::Serialize)]
+struct InsertedScene {
+    detail: StoryDetail,
+    scene_id: i64,
+}
+
+#[derive(serde::Serialize)]
+struct DeletedScene {
+    detail: StoryDetail,
+    /// Restoring this revision undoes the removal.
+    revision_id: i64,
+}
+
+#[derive(serde::Serialize)]
 struct ProfileDto {
     id: String,
     label: String,
@@ -253,6 +266,59 @@ fn restore_revision(state: State<'_, AppState>, revision_id: i64) -> Result<Stor
     let mut conn = state.conn()?;
     let story_id = actions::restore_revision(&mut conn, revision_id)?;
     load_detail(&conn, story_id)
+}
+
+#[tauri::command]
+fn insert_scene(
+    state: State<'_, AppState>,
+    id: i64,
+    after_scene_id: i64,
+) -> Result<InsertedScene, AppError> {
+    let mut conn = state.conn()?;
+    let scene_id = actions::insert_scene(&mut conn, id, after_scene_id)?;
+    Ok(InsertedScene {
+        detail: load_detail(&conn, id)?,
+        scene_id,
+    })
+}
+
+#[tauri::command]
+fn delete_scene(
+    state: State<'_, AppState>,
+    id: i64,
+    scene_id: i64,
+) -> Result<DeletedScene, AppError> {
+    let mut conn = state.conn()?;
+    let revision_id = actions::delete_scene(&mut conn, id, scene_id)?;
+    Ok(DeletedScene {
+        detail: load_detail(&conn, id)?,
+        revision_id,
+    })
+}
+
+#[tauri::command]
+fn move_scene(
+    state: State<'_, AppState>,
+    id: i64,
+    scene_id: i64,
+    to: i64,
+) -> Result<StoryDetail, AppError> {
+    let mut conn = state.conn()?;
+    actions::move_scene(&mut conn, id, scene_id, to)?;
+    load_detail(&conn, id)
+}
+
+#[tauri::command]
+fn update_scene(
+    state: State<'_, AppState>,
+    id: i64,
+    scene_id: i64,
+    text: String,
+    image_prompt: String,
+) -> Result<StoryDetail, AppError> {
+    let mut conn = state.conn()?;
+    actions::update_scene(&mut conn, id, scene_id, text, image_prompt)?;
+    load_detail(&conn, id)
 }
 
 #[derive(serde::Serialize)]
@@ -1065,6 +1131,10 @@ pub fn run() {
             reject_proposal,
             list_revisions,
             restore_revision,
+            insert_scene,
+            delete_scene,
+            move_scene,
+            update_scene,
             get_media,
             set_image_model,
             set_voice,
@@ -1101,4 +1171,49 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_and_subtitle_sources_follow_a_reorder() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let story = db::create_story(&conn, "t", "body").unwrap().id;
+        let scenes = ["one", "two"].map(|name| db::NewScene {
+            text: name.into(),
+            image_prompt: name.into(),
+        });
+        db::replace_scenes(&mut conn, story, &scenes).unwrap();
+        for position in 0..2 {
+            for kind in media::KINDS {
+                media::request_asset(&conn, story, position, kind).unwrap();
+            }
+        }
+        conn.execute(
+            "UPDATE scene_assets SET status = 'ready', file_path = source || '.' || kind",
+            [],
+        )
+        .unwrap();
+        let first = db::list_scenes(&conn, story).unwrap()[0].id;
+
+        actions::move_scene(&mut conn, story, first, 1).unwrap();
+
+        let sources: Vec<_> = export_sources(&conn, story)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.position, s.image, s.audio, s.narration.unwrap()))
+            .collect();
+        let expected = |position, name: &str| {
+            (
+                position,
+                PathBuf::from(format!("{name}.image")),
+                PathBuf::from(format!("{name}.audio")),
+                name.to_owned(),
+            )
+        };
+        assert_eq!(sources, [expected(0, "two"), expected(1, "one")]);
+    }
 }

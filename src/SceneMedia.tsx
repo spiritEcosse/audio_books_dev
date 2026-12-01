@@ -2,7 +2,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useState } from "react";
 import { api, type AssetKind, type MediaInfo, type Scene, type SceneAsset } from "./api";
 import { BusyButton } from "./BusyButton";
-import { type MediaBusy, type MediaChange, findAsset, formatCredits, rowLocked, sceneCredits } from "./mediaCost";
+import { type MediaBusy, type MediaChange, findAsset, formatCredits, hasSource, rowLocked, sceneCredits } from "./mediaCost";
 import { type RowAction, rowAction } from "./rowAction";
 import { RANGE_OPTIONS, type RangeMode, costTip, rangeBounds, rangeCost } from "./rangeRun";
 
@@ -21,6 +21,10 @@ export interface Props {
 }
 
 const KIND_LABEL: Record<AssetKind, string> = { image: "Картинка", audio: "Озвучка" };
+const EMPTY_HINT: Record<AssetKind, string> = {
+  image: "Чтобы сгенерировать, впишите промпт картинки («Изменить»).",
+  audio: "Чтобы сгенерировать, впишите текст озвучки («Изменить»).",
+};
 
 function statusText(asset: SceneAsset | undefined): string {
   if (!asset) return "не создано";
@@ -115,6 +119,8 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
   const asset = findAsset(media, scene.position, kind);
   const [confirming, setConfirming] = useState(false);
   const action = rowAction(asset, sceneCredits(media, scene, kind));
+  const empty = !hasSource(scene, kind);
+  const nothingToGenerate = empty && action.kind === "generate";
   const queued = asset?.status === "requested" && !asset.in_progress;
   const queuedFresh = asset?.status === "requested" && !asset.stale && !asset.in_progress;
   const mainTip =
@@ -143,22 +149,24 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
       <div className="asset-head">
         <strong>{KIND_LABEL[kind]}</strong>
         <span className={`status ${asset?.status === "ready" && asset.stale ? "requested" : (asset?.status ?? "none")}`}>{statusText(asset)}</span>
-        <span className="muted">
-          {asset?.estimate_credits != null
-            ? `${formatCredits(asset.estimate_credits)} кр. (точно)`
-            : `≈${formatCredits(sceneCredits(media, scene, kind))} кр.`}
-        </span>
+        {!empty && (
+          <span className="muted">
+            {asset?.estimate_credits != null
+              ? `${formatCredits(asset.estimate_credits)} кр. (точно)`
+              : `≈${formatCredits(sceneCredits(media, scene, kind))} кр.`}
+          </span>
+        )}
         <span className="run-split">
           <BusyButton
             className="outline"
             busy={busy}
             tag={rowKey}
-            disabled={locked || action.kind === "running"}
-            title={mainTip}
+            disabled={locked || action.kind === "running" || nothingToGenerate}
+            title={nothingToGenerate ? EMPTY_HINT[kind] : mainTip}
             aria-expanded={action.kind === "generate" ? confirming : undefined}
             onClick={onMain}
           >
-            {buttonLabel(action)}
+            {nothingToGenerate ? "Сгенерировать" : buttonLabel(action)}
           </BusyButton>
           <button
             type="button"
@@ -179,7 +187,7 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
               <button
                 type="button"
                 role="menuitem"
-                disabled={locked || asset?.in_progress === true}
+                disabled={locked || empty || asset?.in_progress === true}
                 onClick={() => {
                   setMenuOpen(false);
                   const calls = rowCalls(kind, storyId, scene.position);
@@ -216,7 +224,8 @@ export function AssetRow({ kind, scene, scenes, storyId, media, disabled, busy, 
           )}
         </span>
       </div>
-      {confirming && action.kind === "generate" && (
+      {nothingToGenerate && <p className="muted small">{EMPTY_HINT[kind]}</p>}
+      {confirming && !empty && action.kind === "generate" && (
         <div className="confirm price-box" role="status">
           <span>
             {KIND_LABEL[kind]}, сцена {scene.position + 1}:{" "}
