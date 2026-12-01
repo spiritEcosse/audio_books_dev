@@ -23,6 +23,47 @@ export function toggleCard(opened: Opened, id: number): Opened {
   return { all: true, ids };
 }
 
+/** The cards of the story on screen. */
+export interface Cards {
+  readonly opened: Opened;
+  /** The open scene sent with a chat message: the card opened most recently, null when there is none. */
+  readonly current: number | null;
+}
+
+export const NO_CARDS: Cards = { opened: NONE_OPEN, current: null };
+
+/** A click on a card's header. */
+export function toggleScene(cards: Cards, id: number): Cards {
+  const opened = toggleCard(cards.opened, id);
+  if (isOpen(opened, id)) return { opened, current: id };
+  return { opened, current: cards.current === id ? null : cards.current };
+}
+
+/** «Развернуть всё» and «Свернуть всё». */
+export function toggleAll(cards: Cards): Cards {
+  return { opened: { all: !cards.opened.all, ids: new Set() }, current: null };
+}
+
+/** Opens one scene alone, as asked from outside the list. */
+export function focusScene(id: number): Cards {
+  return { opened: { all: false, ids: new Set([id]) }, current: id };
+}
+
+/** A scene inserted by hand. With everything expanded its card is open already. */
+export function openAdded(cards: Cards, id: number): Cards {
+  return cards.opened.all ? { opened: cards.opened, current: id } : focusScene(id);
+}
+
+export function dismissCurrent(cards: Cards): Cards {
+  return { opened: cards.opened, current: null };
+}
+
+/** Drops the open scene once it is deleted. The same object when nothing changes. */
+export function keptCards(cards: Cards, scenes: readonly Scene[]): Cards {
+  if (cards.current === null || scenes.some((scene) => scene.id === cards.current)) return cards;
+  return dismissCurrent(cards);
+}
+
 export type Tone = "ready" | "stale" | "wait" | "failed" | "none";
 
 export interface AssetMark {

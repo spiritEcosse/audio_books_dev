@@ -16,7 +16,7 @@ import { MediaToolbar } from "./MediaToolbar";
 import { SceneCard, type DropSide } from "./SceneCard";
 import { type Draft, type Drafts, draftToSave, dropIndex, orphanedDrafts, sameContent, sceneListKey, startDraft } from "./sceneEdit";
 import { OrphanedDrafts } from "./SceneEditor";
-import { NONE_OPEN, type Opened, isOpen, toggleCard } from "./sceneCards";
+import { type Cards, focusScene, isOpen, openAdded, toggleAll, toggleScene } from "./sceneCards";
 
 /** A request to open one scene, from outside the list. */
 export interface SceneFocus {
@@ -32,6 +32,12 @@ interface Props {
   /** With the "Сцены" switch on, the cards show images and narration. */
   withMedia: boolean;
   focus: SceneFocus | null;
+  /** Which cards are open; kept by the owner, which also shows the open scene in the chat. */
+  cards: Cards;
+  onCards: (update: (cards: Cards) => Cards) => void;
+  /** Scenes changed by Claude and not opened since. */
+  marked: ReadonlySet<number> | undefined;
+  onRestoreRevision: (revisionId: number) => void;
   /** Shown under the cards while the switch is off. */
   footer: ReactNode;
   /** Shown instead of the list while the story has no scenes. */
@@ -91,6 +97,7 @@ function reveal(list: HTMLElement, id: number): () => void {
 
 export function SceneList(props: Props) {
   const { storyId, scenes, media, disabled, busy, onMediaChange, withMedia, focus, drafts, lockReason } = props;
+  const { onCards } = props;
   const setDraft = props.onDraft;
   const scenesLocked = lockReason !== null;
   const [showTags, setShowTags] = useState(true);
@@ -149,7 +156,7 @@ export function SceneList(props: Props) {
       label: `Генерирую ${planCost?.count ?? 0} шт.… это может занять несколько минут`,
     });
   };
-  const [opened, setOpened] = useState<Opened>(NONE_OPEN);
+  const { opened } = props.cards;
   const [revealed, setRevealed] = useState<SceneFocus | null>(null);
   const listRef = useRef<HTMLOListElement>(null);
   const toolsRef = useRef<HTMLDivElement>(null);
@@ -159,16 +166,16 @@ export function SceneList(props: Props) {
   }, [withMedia]);
   useEffect(() => {
     if (!focus) return;
-    setOpened({ all: false, ids: new Set([focus.id]) });
+    onCards(() => focusScene(focus.id));
     setRevealed({ id: focus.id });
-  }, [focus]);
+  }, [focus, onCards]);
   useEffect(() => {
     if (revealed && listRef.current) return reveal(listRef.current, revealed.id);
   }, [revealed]);
   const toggle = (id: number) => {
-    const next = toggleCard(opened, id);
-    setOpened(next);
-    if (!next.all && next.ids.has(id)) setRevealed({ id });
+    const next = toggleScene(props.cards, id);
+    onCards(() => next);
+    if (!next.opened.all && next.opened.ids.has(id)) setRevealed({ id });
   };
   useEffect(() => {
     if (!moved) return;
@@ -195,8 +202,7 @@ export function SceneList(props: Props) {
     const result = await props.onSceneChange(() => api.insertScene(storyId, scene.id));
     const added = result?.detail.scenes.find((s) => s.id === result.scene_id);
     if (!added) return;
-    // With everything expanded the new card is open already.
-    setOpened((current) => (current.all ? current : { all: false, ids: new Set([added.id]) }));
+    onCards((cards) => openAdded(cards, added.id));
     setRevealed({ id: added.id });
     edit(added);
   };
@@ -209,8 +215,6 @@ export function SceneList(props: Props) {
       listKey: sceneListKey(result.detail.scenes),
     });
   };
-  const restore = (revisionId: number) =>
-    void props.onSceneChange(async () => ({ detail: await api.restoreRevision(revisionId) }));
   const move = async (id: number, to: number) => {
     const result = await props.onSceneChange(async () => ({ detail: await api.moveScene(storyId, id, to) }));
     if (result) setMoved({ id });
@@ -237,7 +241,7 @@ export function SceneList(props: Props) {
         type="button"
         disabled={scenesLocked}
         title={lockReason ?? undefined}
-        onClick={() => restore(undo.revisionId)}
+        onClick={() => props.onRestoreRevision(undo.revisionId)}
       >
         Вернуть
       </button>
@@ -298,7 +302,7 @@ export function SceneList(props: Props) {
         </div>
       )}
       <div className="list-tools">
-        <button type="button" className="secondary" onClick={() => setOpened({ all: !opened.all, ids: new Set() })}>
+        <button type="button" className="secondary" onClick={() => onCards(toggleAll)}>
           {opened.all ? "Свернуть всё" : "Развернуть всё"}
         </button>
       </div>
@@ -323,6 +327,7 @@ export function SceneList(props: Props) {
             media={shownMedia}
             withMedia={withMedia}
             open={isOpen(opened, scene.id)}
+            changed={props.marked?.has(scene.id) ?? false}
             showTags={withMedia && showTags}
             disabled={disabled}
             busy={busy}

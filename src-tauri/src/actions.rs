@@ -2,26 +2,13 @@
 
 use rusqlite::Connection;
 
-use crate::db::{self, NewScene, REVISION_KIND_SCENES, SceneEntry};
+use crate::chat::{self, Update};
+use crate::db::{
+    self, NewScene, REVISION_KIND_SCENES, Scene, SceneChanges, SceneEntry, scene_entries,
+};
 use crate::error::AppError;
+use crate::scene_changes::{self, Change, Rejection};
 use crate::{media, scene_moves};
-
-fn scene_entries(conn: &Connection, story_id: i64) -> Result<Vec<SceneEntry>, AppError> {
-    Ok(db::list_scenes(conn, story_id)?
-        .into_iter()
-        .map(|s| SceneEntry {
-            id: Some(s.id),
-            scene: NewScene {
-                text: s.text,
-                image_prompt: s.image_prompt,
-            },
-        })
-        .collect())
-}
-
-fn to_json<T: serde::Serialize>(scenes: &[T]) -> Result<String, AppError> {
-    serde_json::to_string(scenes).map_err(|e| AppError::new(format!("cannot snapshot scenes: {e}")))
-}
 
 /// Saves the scenes as a revision, ids included, so that restoring it gives each scene its own media back.
 fn add_scenes_revision(
@@ -29,7 +16,9 @@ fn add_scenes_revision(
     story_id: i64,
     scenes: &[SceneEntry],
 ) -> Result<i64, AppError> {
-    db::add_revision(conn, story_id, REVISION_KIND_SCENES, &to_json(scenes)?)
+    let json = serde_json::to_string(scenes)
+        .map_err(|e| AppError::new(format!("cannot snapshot scenes: {e}")))?;
+    db::add_revision(conn, story_id, REVISION_KIND_SCENES, &json)
 }
 
 fn snapshot_scenes(conn: &Connection, story_id: i64) -> Result<(), AppError> {
@@ -47,11 +36,15 @@ fn note_scenes(
     what: &str,
     scenes: &[SceneEntry],
 ) -> Result<(), AppError> {
-    let scenes: Vec<&NewScene> = scenes.iter().map(|entry| &entry.scene).collect();
+    let numbered = chat::numbered_scenes(
+        scenes
+            .iter()
+            .map(|entry| (entry.scene.text.as_str(), entry.scene.image_prompt.as_str())),
+    )?;
     db::set_scenes_note(
         conn,
         story_id,
-        &format!("{what} The current scenes are now:\n{}", to_json(&scenes)?),
+        &format!("{what} The current scenes are now:\n{numbered}"),
     )
 }
 
@@ -171,16 +164,132 @@ pub fn update_scene(
     Ok(())
 }
 
-/// Replaces all scenes with Claude's list, saving the previous ones as a revision first. A pending note about
-/// the scenes is dropped: it would describe a list that no longer exists.
-pub fn apply_scenes(
-    conn: &mut Connection,
+/// Saves Claude's complete list, the first split of a story, and returns the scene ids. Scenes there already are
+/// saved as a revision first. A pending note about the scenes is dropped: it would describe a list that no longer
+/// exists. Call inside a transaction.
+fn apply_scenes(
+    conn: &Connection,
     story_id: i64,
     scenes: &[NewScene],
-) -> Result<(), AppError> {
+) -> Result<Vec<i64>, AppError> {
     snapshot_scenes(conn, story_id)?;
-    db::replace_scenes(conn, story_id, scenes)?;
-    db::delete_scenes_note(conn, story_id)
+    // Scenes removed earlier come back with their media.
+    let entries = scene_moves::follow_and_identify(conn, story_id, scenes)?;
+    let ids = db::write_scenes(conn, story_id, &entries)?;
+    media::cancel_outdated_requests(conn, story_id)?;
+    db::delete_scenes_note(conn, story_id)?;
+    Ok(ids)
+}
+
+/// Applies Claude's operations to the list it was shown. Scenes they do not name stay as they are, with their media
+/// and history. Returns `None`, having written nothing, when they leave the list as it was. Call inside a
+/// transaction.
+fn apply_changes(
+    conn: &Connection,
+    story_id: i64,
+    before: &[SceneEntry],
+    changes: &[Change],
+) -> Result<Result<Option<SceneChanges>, Rejection>, AppError> {
+    let plan = match scene_changes::plan(before, changes) {
+        Ok(plan) => plan,
+        Err(rejection) => return Ok(Err(rejection)),
+    };
+    if plan.scenes == before {
+        return Ok(Ok(None));
+    }
+    let undo_revision_id = if before.is_empty() {
+        None
+    } else {
+        Some(add_scenes_revision(conn, story_id, before)?)
+    };
+    scene_moves::follow_ids(conn, story_id, &plan.scenes)?;
+    let ids = db::write_scenes(conn, story_id, &plan.scenes)?;
+    media::cancel_outdated_requests(conn, story_id)?;
+    let added: Vec<i64> = plan
+        .scenes
+        .iter()
+        .zip(ids)
+        .filter_map(|(entry, id)| entry.id.is_none().then_some(id))
+        .collect();
+    // A resumed session saw the list once; new numbers have to be told.
+    if added.is_empty() && plan.moved.is_empty() && plan.removed.is_empty() {
+        db::delete_scenes_note(conn, story_id)?;
+    } else {
+        note_scenes(
+            conn,
+            story_id,
+            "Your changes were applied and the scene numbers changed.",
+            &plan.scenes,
+        )?;
+    }
+    Ok(Ok(Some(SceneChanges {
+        edited: plan.edited,
+        added,
+        moved: plan.moved,
+        removed: plan.removed,
+        undo_revision_id,
+    })))
+}
+
+/// Does what a reply asks for with the scenes, if it still can: `shown` is the list Claude was answering about.
+fn apply_update(
+    conn: &Connection,
+    story_id: i64,
+    shown: &[SceneEntry],
+    update: &Update,
+) -> Result<Result<Option<SceneChanges>, Rejection>, AppError> {
+    match update {
+        Update::Keep => Ok(Ok(None)),
+        Update::Invalid(rejection) => Ok(Err(rejection.clone())),
+        // The user may have changed the scenes while Claude was answering: its numbers would name others.
+        _ if scene_entries(conn, story_id)? != shown => Ok(Err(Rejection::ScenesChangedMeanwhile)),
+        Update::Scenes(_) if !shown.is_empty() => Ok(Err(Rejection::FullList)),
+        Update::Scenes(scenes) => Ok(Ok(Some(SceneChanges {
+            added: apply_scenes(conn, story_id, scenes)?,
+            ..SceneChanges::default()
+        }))),
+        Update::Changes(changes) => apply_changes(conn, story_id, shown, changes),
+    }
+}
+
+/// Saves Claude's answer and applies it, all or nothing, in one transaction. `shown` and `sent_notes` are the scenes
+/// and the pending notes that went into the turn.
+pub fn finish_turn(
+    conn: &mut Connection,
+    story_id: i64,
+    shown: &[Scene],
+    sent_notes: &[i64],
+    reply: &str,
+    update: &Update,
+) -> Result<(), AppError> {
+    let shown: Vec<SceneEntry> = shown
+        .iter()
+        .map(|s| SceneEntry {
+            id: Some(s.id),
+            scene: NewScene {
+                text: s.text.clone(),
+                image_prompt: s.image_prompt.clone(),
+            },
+        })
+        .collect();
+    let tx = conn.transaction()?;
+    db::delete_notes(&tx, sent_notes)?;
+    match apply_update(&tx, story_id, &shown, update)? {
+        Ok(changes) => {
+            let message = db::add_message(&tx, story_id, "assistant", reply, changes.is_some())?;
+            if let Some(changes) = changes {
+                let after = scene_entries(&tx, story_id)?;
+                db::set_message_changes(&tx, message, &changes, &after)?;
+            }
+        }
+        Err(rejection) => {
+            let message = db::add_message(&tx, story_id, "assistant", &rejection.message(), false)?;
+            db::set_message_rejected(&tx, message)?;
+            db::add_note(&tx, story_id, &rejection.note())?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Brings back the text and image prompt a scene had, with the same effects as editing it by hand. Refuses a version
@@ -247,14 +356,14 @@ mod tests {
 
     #[test]
     fn applying_scenes_snapshots_the_previous_ones() {
-        let (mut conn, id) = setup();
-        apply_scenes(&mut conn, id, &[scene("first")]).unwrap();
+        let (conn, id) = setup();
+        apply_scenes(&conn, id, &[scene("first")]).unwrap();
         assert!(
             db::list_revisions(&conn, id).unwrap().is_empty(),
             "nothing to snapshot yet"
         );
 
-        apply_scenes(&mut conn, id, &[scene("second")]).unwrap();
+        apply_scenes(&conn, id, &[scene("second")]).unwrap();
 
         let revisions = db::list_revisions(&conn, id).unwrap();
         assert_eq!(revisions.len(), 1);
@@ -264,8 +373,8 @@ mod tests {
     #[test]
     fn restoring_scenes_brings_them_back_and_is_itself_undoable() {
         let (mut conn, id) = setup();
-        apply_scenes(&mut conn, id, &[scene("first")]).unwrap();
-        apply_scenes(&mut conn, id, &[scene("second")]).unwrap();
+        apply_scenes(&conn, id, &[scene("first")]).unwrap();
+        apply_scenes(&conn, id, &[scene("second")]).unwrap();
         let old = db::list_revisions(&conn, id).unwrap()[0].id;
 
         restore_revision(&mut conn, old).unwrap();
@@ -525,7 +634,7 @@ mod tests {
         assert!(notes[1].text.contains("second") && !notes[1].text.contains("first"));
         assert!(!notes[1].text.contains("\"id\""));
 
-        apply_scenes(&mut conn, story, &[scene("from claude")]).unwrap();
+        apply_scenes(&conn, story, &[scene("from claude")]).unwrap();
         assert_eq!(db::list_notes(&conn, story).unwrap().len(), 1);
     }
 
@@ -596,12 +705,7 @@ mod tests {
         let (mut conn, story, old) = story_with(&["a", "b"]);
 
         update_scene(&mut conn, story, old[0], "hand".into(), "a".into()).unwrap();
-        apply_scenes(
-            &mut conn,
-            story,
-            &[pair_of("claude", "a"), pair_of("b", "b")],
-        )
-        .unwrap();
+        apply_scenes(&conn, story, &[pair_of("claude", "a"), pair_of("b", "b")]).unwrap();
         let revision = db::list_revisions(&conn, story).unwrap()[0].id;
         restore_revision(&mut conn, revision).unwrap();
 
@@ -687,11 +791,11 @@ mod tests {
 
     #[test]
     fn claudes_list_keeps_the_ids_of_the_scenes_it_continues() {
-        let (mut conn, story, old) = story_with(&["a", "b", "c"]);
+        let (conn, story, old) = story_with(&["a", "b", "c"]);
 
         // Moved, rewritten and new.
         apply_scenes(
-            &mut conn,
+            &conn,
             story,
             &[
                 scene_named("c"),
@@ -711,11 +815,11 @@ mod tests {
     #[test]
     fn a_scene_rewritten_between_the_same_neighbours_or_at_an_end_keeps_its_id() {
         for rewritten in 0..3 {
-            let (mut conn, story, old) = story_with(&["a", "b", "c"]);
+            let (conn, story, old) = story_with(&["a", "b", "c"]);
             let mut list = ["a", "b", "c"].map(scene_named);
             list[rewritten] = scene_named("new");
 
-            apply_scenes(&mut conn, story, &list).unwrap();
+            apply_scenes(&conn, story, &list).unwrap();
 
             assert_eq!(ids(&conn, story), old);
             assert_eq!(versions(&conn, story, old[rewritten]).len(), 1);
@@ -724,9 +828,9 @@ mod tests {
 
     #[test]
     fn a_rewrite_next_to_a_removed_scene_never_takes_the_removed_scenes_id() {
-        let (mut conn, story, old) = story_with(&["a", "b", "c"]);
+        let (conn, story, old) = story_with(&["a", "b", "c"]);
 
-        apply_scenes(&mut conn, story, &["B", "c"].map(scene_named)).unwrap();
+        apply_scenes(&conn, story, &["B", "c"].map(scene_named)).unwrap();
 
         // Two old scenes for one new one: which was rewritten is unknown, so it starts a history of its own.
         let now = ids(&conn, story);
@@ -737,11 +841,11 @@ mod tests {
 
     #[test]
     fn a_match_by_place_alone_gives_way_to_the_pairing_between_neighbours() {
-        let (mut conn, story, old) = story_with(&["a", "b", "c", "d"]);
+        let (conn, story, old) = story_with(&["a", "b", "c", "d"]);
 
         // "B" sits where "c" was.
         let list = ["x", "a", "B", "C", "d"].map(scene_named);
-        apply_scenes(&mut conn, story, &list).unwrap();
+        apply_scenes(&conn, story, &list).unwrap();
 
         let now = ids(&conn, story);
         assert_eq!(now[1..], old[..]);
@@ -750,10 +854,10 @@ mod tests {
 
     #[test]
     fn the_id_goes_with_media_that_follows_the_place() {
-        let (mut conn, story, old) = story_with(&["a", "b", "c"]);
+        let (conn, story, old) = story_with(&["a", "b", "c"]);
         picture(&conn, story, 0, "of a");
 
-        apply_scenes(&mut conn, story, &["B", "c"].map(scene_named)).unwrap();
+        apply_scenes(&conn, story, &["B", "c"].map(scene_named)).unwrap();
 
         assert_eq!(ids(&conn, story), [old[0], old[2]]);
         assert_eq!(pictures(&conn, story), at(&[(0, "of a")]));
@@ -761,11 +865,11 @@ mod tests {
 
     #[test]
     fn leftover_scenes_between_matched_neighbours_are_paired_in_order() {
-        let (mut conn, story, old) = story_with(&["u", "v", "a", "b", "c", "d"]);
+        let (conn, story, old) = story_with(&["u", "v", "a", "b", "c", "d"]);
 
         // The rewritten scenes land on places other scenes already hold, so nothing matches them for media.
         let list = ["a", "B", "C", "d", "u", "v"].map(scene_named);
-        apply_scenes(&mut conn, story, &list).unwrap();
+        apply_scenes(&conn, story, &list).unwrap();
 
         assert_eq!(
             ids(&conn, story),
@@ -777,10 +881,10 @@ mod tests {
 
     #[test]
     fn unequal_leftovers_are_not_paired() {
-        let (mut conn, story, old) = story_with(&["a", "b", "c"]);
+        let (conn, story, old) = story_with(&["a", "b", "c"]);
 
         let list = ["x", "a", "B1", "B2", "c"].map(scene_named);
-        apply_scenes(&mut conn, story, &list).unwrap();
+        apply_scenes(&conn, story, &list).unwrap();
 
         assert!(!ids(&conn, story).contains(&old[1]));
     }
@@ -791,7 +895,7 @@ mod tests {
         picture(&conn, story, 1, "of b");
 
         let list = ["x", "a", "B", "c"].map(scene_named);
-        apply_scenes(&mut conn, story, &list).unwrap();
+        apply_scenes(&conn, story, &list).unwrap();
         assert!(!ids(&conn, story).contains(&old[1]));
         assert!(pictures(&conn, story).is_empty());
 
@@ -806,9 +910,9 @@ mod tests {
         let (mut conn, story, old) = story_with(&["a", "b"]);
         update_scene(&mut conn, story, old[1], "b2".into(), "b".into()).unwrap();
         picture(&conn, story, 1, "of b");
-        apply_scenes(&mut conn, story, &[scene_named("a")]).unwrap();
+        apply_scenes(&conn, story, &[scene_named("a")]).unwrap();
 
-        apply_scenes(&mut conn, story, &[scene_named("a"), pair_of("b2", "b")]).unwrap();
+        apply_scenes(&conn, story, &[scene_named("a"), pair_of("b2", "b")]).unwrap();
 
         assert_eq!(ids(&conn, story), old);
         assert_eq!(versions(&conn, story, old[1]), pairs(&[("b", "b")]));
@@ -817,5 +921,326 @@ mod tests {
 
     fn scene_named(name: &str) -> NewScene {
         pair_of(name, name)
+    }
+
+    /// Runs a turn whose reply is this raw text, as if Claude had been shown the current scenes.
+    fn turn(conn: &mut Connection, story: i64, raw: &str) {
+        let shown = db::list_scenes(conn, story).unwrap();
+        turn_about(conn, story, &shown, raw);
+    }
+
+    fn turn_about(conn: &mut Connection, story: i64, shown: &[Scene], raw: &str) {
+        let sent: Vec<i64> = db::list_notes(conn, story)
+            .unwrap()
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        let parsed = chat::parse_envelope(raw);
+        finish_turn(conn, story, shown, &sent, &parsed.reply, &parsed.update).unwrap();
+    }
+
+    fn changing(changes: &str) -> String {
+        format!(r#"{{"reply":"done","scenes":null,"changes":[{changes}]}}"#)
+    }
+
+    fn last_message(conn: &Connection, story: i64) -> db::Message {
+        db::list_messages(conn, story).unwrap().pop().unwrap()
+    }
+
+    fn undo_id(conn: &Connection, story: i64, message: usize) -> Option<i64> {
+        db::list_messages(conn, story).unwrap()[message]
+            .changes
+            .as_ref()
+            .unwrap()
+            .undo_revision_id
+    }
+
+    fn notes(conn: &Connection, story: i64) -> Vec<String> {
+        db::list_notes(conn, story)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.text)
+            .collect()
+    }
+
+    #[test]
+    fn the_first_split_lists_every_scene_as_added_without_an_undo() {
+        let (mut conn, story) = setup();
+
+        turn(
+            &mut conn,
+            story,
+            r#"{"reply":"split","scenes":[{"text":"a","image_prompt":"a"},{"text":"b","image_prompt":"b"}]}"#,
+        );
+
+        let message = last_message(&conn, story);
+        assert!(message.scenes_changed && !message.rejected);
+        assert_eq!(
+            message.changes,
+            Some(SceneChanges {
+                added: ids(&conn, story),
+                ..SceneChanges::default()
+            })
+        );
+        assert_eq!(texts(&conn, story), ["a", "b"]);
+        assert!(notes(&conn, story).is_empty());
+    }
+
+    #[test]
+    fn changes_are_applied_by_id_and_media_and_history_follow() {
+        let (mut conn, story, old) = story_with(&["a", "b", "c", "d"]);
+        for (position, name) in (0..).zip(["a", "b", "c", "d"]) {
+            picture(&conn, story, position, name);
+        }
+
+        turn(
+            &mut conn,
+            story,
+            &changing(
+                r#"{"op":"edit","scene":3,"text":"C"},
+                   {"op":"move","scene":4,"after":0},
+                   {"op":"delete","scene":2},
+                   {"op":"insert","after":3,"text":"x","image_prompt":"x"}"#,
+            ),
+        );
+
+        let now = ids(&conn, story);
+        assert_eq!(texts(&conn, story), ["d", "a", "C", "x"]);
+        assert_eq!(now[..3], [old[3], old[0], old[2]]);
+        assert!(!old.contains(&now[3]));
+        assert_eq!(pictures(&conn, story), at(&[(0, "d"), (1, "a"), (2, "c")]));
+        assert_eq!(versions(&conn, story, old[2]), pairs(&[("c", "c")]));
+        assert!(versions(&conn, story, old[0]).is_empty());
+
+        let revision = db::list_revisions(&conn, story).unwrap()[0].id;
+        assert_eq!(
+            last_message(&conn, story).changes,
+            Some(SceneChanges {
+                edited: vec![old[2]],
+                added: vec![now[3]],
+                moved: vec![old[3]],
+                removed: vec![2],
+                undo_revision_id: Some(revision),
+            })
+        );
+        let note = notes(&conn, story);
+        assert_eq!(note.len(), 1);
+        assert!(note[0].contains(r#"{"number":1,"text":"d""#));
+        assert!(note[0].contains(r#"{"number":4,"text":"x""#));
+
+        restore_revision(&mut conn, revision).unwrap();
+        assert_eq!(ids(&conn, story), old);
+        assert_eq!(texts(&conn, story), ["a", "b", "c", "d"]);
+        assert_eq!(
+            pictures(&conn, story),
+            at(&[(0, "a"), (1, "b"), (2, "c"), (3, "d")])
+        );
+    }
+
+    #[test]
+    fn an_edit_alone_leaves_no_note_and_takes_back_outdated_requests() {
+        let (mut conn, story, _) = story_with(&["a", "b"]);
+        media::request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+        media::request_asset(&conn, story, 1, KIND_AUDIO).unwrap();
+        let second = ids(&conn, story)[1];
+        update_scene(&mut conn, story, second, "b".into(), "p".into()).unwrap();
+
+        turn(
+            &mut conn,
+            story,
+            &changing(r#"{"op":"edit","scene":1,"text":"A"}"#),
+        );
+
+        assert!(notes(&conn, story).is_empty());
+        let left: Vec<i64> = media::list_assets(&conn, story)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.position)
+            .collect();
+        assert_eq!(left, [1]);
+    }
+
+    #[test]
+    fn a_reply_that_changes_nothing_has_no_changes() {
+        let (mut conn, story, _) = story_with(&["a"]);
+
+        turn(
+            &mut conn,
+            story,
+            &changing(r#"{"op":"edit","scene":1,"text":"a"}"#),
+        );
+
+        let message = last_message(&conn, story);
+        assert_eq!(message.content, "done");
+        assert!(!message.scenes_changed && !message.rejected);
+        assert_eq!(message.changes, None);
+        assert!(db::list_revisions(&conn, story).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_reply_changes_nothing_and_claude_is_told_why() {
+        let full_list = r#"{"reply":"secret","scenes":[{"text":"z","image_prompt":"z"}]}"#;
+        let valid_then_missing =
+            changing(r#"{"op":"edit","scene":1,"text":"A"},{"op":"delete","scene":9}"#);
+        let unknown = changing(r#"{"op":"swap","scene":1}"#);
+        let cases = [
+            (valid_then_missing.as_str(), "сцены 9 нет", "no scene 9"),
+            (unknown.as_str(), "неверном формате", "swap"),
+            (full_list, "весь список сцен", "already has scenes"),
+        ];
+        for (raw, shown, told) in cases {
+            let (mut conn, story, old) = story_with(&["a", "b"]);
+            media::request_asset(&conn, story, 0, KIND_AUDIO).unwrap();
+            db::add_note(&conn, story, "already sent").unwrap();
+
+            turn(&mut conn, story, raw);
+
+            let message = last_message(&conn, story);
+            assert!(message.rejected && !message.scenes_changed, "{raw}");
+            assert_eq!(message.changes, None);
+            assert!(message.content.starts_with("Ответ не применён: "));
+            assert!(message.content.contains(shown), "{}", message.content);
+            assert_eq!(ids(&conn, story), old);
+            assert_eq!(texts(&conn, story), ["a", "b"]);
+            assert!(db::list_revisions(&conn, story).unwrap().is_empty());
+            assert_eq!(media::list_assets(&conn, story).unwrap().len(), 1);
+            let note = notes(&conn, story);
+            assert_eq!(note.len(), 1, "{note:?}");
+            assert!(note[0].contains("NOT applied") && note[0].contains(told));
+        }
+    }
+
+    #[test]
+    fn changes_to_scenes_edited_while_claude_answered_are_rejected() {
+        let (mut conn, story, old) = story_with(&["a", "b"]);
+        let shown = db::list_scenes(&conn, story).unwrap();
+        move_scene(&mut conn, story, old[1], 0).unwrap();
+
+        // The manual note was written after the turn read the notes, so it is not among the sent ones.
+        let parsed = chat::parse_envelope(&changing(r#"{"op":"delete","scene":1}"#));
+        finish_turn(&mut conn, story, &shown, &[], &parsed.reply, &parsed.update).unwrap();
+
+        assert!(last_message(&conn, story).rejected);
+        assert_eq!(texts(&conn, story), ["b", "a"]);
+        assert_eq!(notes(&conn, story).len(), 2);
+
+        turn_about(&mut conn, story, &shown, r#"{"reply":"just talk"}"#);
+        assert_eq!(last_message(&conn, story).content, "just talk");
+        assert!(!last_message(&conn, story).rejected);
+    }
+
+    #[test]
+    fn undo_is_offered_only_while_the_scenes_are_what_the_reply_left() {
+        let (mut conn, story, old) = story_with(&["a", "b"]);
+        turn(
+            &mut conn,
+            story,
+            &changing(r#"{"op":"edit","scene":1,"text":"A"}"#),
+        );
+        assert!(undo_id(&conn, story, 0).is_some());
+
+        update_scene(&mut conn, story, old[1], "hand".into(), "b".into()).unwrap();
+        assert_eq!(undo_id(&conn, story, 0), None);
+
+        turn(&mut conn, story, &changing(r#"{"op":"delete","scene":2}"#));
+        let undo = undo_id(&conn, story, 1).unwrap();
+        assert_eq!(undo_id(&conn, story, 0), None);
+
+        restore_revision(&mut conn, undo).unwrap();
+        assert_eq!(texts(&conn, story), ["A", "hand"]);
+        assert_eq!(undo_id(&conn, story, 1), None);
+    }
+
+    #[test]
+    fn a_paid_generation_survives_a_chat_delete_and_its_undo() {
+        // Launched without saved ids, and launched with them (only the result is missing).
+        for (session, awaiting) in [(None, false), (Some("s"), true)] {
+            let (mut conn, story, old) = story_with(&["a", "b"]);
+            media::request_asset(&conn, story, 1, KIND_AUDIO).unwrap();
+            conn.execute(
+                "UPDATE scene_assets SET started_at = CURRENT_TIMESTAMP, session_id = ?1, flow_id = ?1",
+                [session],
+            )
+            .unwrap();
+
+            turn(&mut conn, story, &changing(r#"{"op":"delete","scene":2}"#));
+            assert!(media::list_assets(&conn, story).unwrap().is_empty());
+            let undo = undo_id(&conn, story, 0).unwrap();
+            restore_revision(&mut conn, undo).unwrap();
+
+            assert_eq!(ids(&conn, story), old);
+            let assets = media::list_assets(&conn, story).unwrap();
+            assert_eq!(assets.len(), 1);
+            assert_eq!(
+                (assets[0].position, assets[0].status.as_str()),
+                (1, "requested")
+            );
+            assert_eq!(
+                (assets[0].in_progress, assets[0].awaiting_result),
+                (true, awaiting)
+            );
+        }
+    }
+
+    #[test]
+    fn references_and_character_switches_follow_chat_changes_and_their_undo() {
+        let (mut conn, story, _) = story_with(&["a", "b", "c"]);
+        media::set_reference(&conn, story, 1, "of b").unwrap();
+        conn.execute(
+            "INSERT INTO story_characters (story_id, name, file_path) VALUES (?1, 'Owl', 'owl')",
+            [story],
+        )
+        .unwrap();
+        let owl = conn.last_insert_rowid();
+        crate::characters::set_in_scene(&conn, story, 2, owl, false).unwrap();
+        // (positions of the references, positions where the character is off)
+        let places = |conn: &Connection| {
+            let references: Vec<i64> = media::list_references(conn, story)
+                .unwrap()
+                .iter()
+                .map(|r| r.position)
+                .collect();
+            let off: Vec<i64> = crate::characters::list_off(conn, story)
+                .unwrap()
+                .iter()
+                .map(|o| o.position)
+                .collect();
+            (references, off)
+        };
+
+        turn(
+            &mut conn,
+            story,
+            &changing(r#"{"op":"delete","scene":2},{"op":"move","scene":3,"after":0}"#),
+        );
+        assert_eq!(places(&conn), (vec![], vec![0]));
+
+        let undo = undo_id(&conn, story, 0).unwrap();
+        restore_revision(&mut conn, undo).unwrap();
+        assert_eq!(places(&conn), (vec![1], vec![2]));
+    }
+
+    #[test]
+    fn a_first_split_sent_as_changes_is_applied() {
+        let (mut conn, story) = setup();
+
+        turn(
+            &mut conn,
+            story,
+            &changing(
+                r#"{"op":"insert","after":0,"text":"a","image_prompt":"a"},
+                   {"op":"insert","after":0,"text":"b","image_prompt":"b"}"#,
+            ),
+        );
+
+        assert_eq!(texts(&conn, story), ["a", "b"]);
+        assert_eq!(
+            last_message(&conn, story).changes,
+            Some(SceneChanges {
+                added: ids(&conn, story),
+                ..SceneChanges::default()
+            })
+        );
+        assert!(db::list_revisions(&conn, story).unwrap().is_empty());
     }
 }

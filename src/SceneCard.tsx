@@ -28,6 +28,8 @@ interface Props {
   /** The "Сцены" switch; `media` may still be loading while it is on. */
   withMedia: boolean;
   open: boolean;
+  /** Claude changed the scene and the card has not been opened since. */
+  changed: boolean;
   showTags: boolean;
   disabled: boolean;
   busy: readonly MediaBusy[];
@@ -108,6 +110,7 @@ export function SceneCard(props: Props) {
   const cardClass = [
     "card",
     open && "open",
+    props.changed && "changed",
     props.dragged && "dragged",
     props.dropSide && !props.dragged && `drop-${props.dropSide}`,
   ]
@@ -166,6 +169,7 @@ export function SceneCard(props: Props) {
               <Chip media={media} position={scene.position} kind="audio" busy={busy} />
             </>
           )}
+          {props.changed && <span className="chip claude">изменено Claude</span>}
         </button>
         <div className="card-tools">
           <button
