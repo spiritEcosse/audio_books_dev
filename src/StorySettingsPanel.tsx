@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AgeGroup, ProfilesInfo, StorySettings, StoryStats } from "./api";
+import { AGE_LABELS, overTarget } from "./storyChip";
 
 interface Props {
   settings: StorySettings;
@@ -9,13 +10,6 @@ interface Props {
   onChange: (settings: StorySettings) => void;
 }
 
-const AGE_LABELS: Record<AgeGroup, string> = {
-  up_to_5: "До 5 лет",
-  up_to_10: "До 10 лет",
-  up_to_15: "До 15 лет",
-  adult: "Взрослые",
-};
-const OVER_TARGET_RATIO = 1.15;
 
 export function StorySettingsPanel({ settings, stats, profiles, disabled, onChange }: Props) {
   const [minutes, setMinutes] = useState(String(settings.target_minutes));
@@ -33,7 +27,7 @@ export function StorySettingsPanel({ settings, stats, profiles, disabled, onChan
     }
   };
 
-  const over = stats.estimated_minutes > settings.target_minutes * OVER_TARGET_RATIO;
+  const over = overTarget(settings, stats);
 
   return (
     <div className="settings">

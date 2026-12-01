@@ -23,18 +23,18 @@ export function StoryForm({ onCreate }: Props) {
 
   return (
     <form className="story-form" onSubmit={submit}>
-      <input
-        placeholder="Название"
-        value={title}
-        onChange={(e) => setTitle(e.target.value)}
-      />
-      <textarea
-        placeholder="Текст истории"
-        rows={6}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-      />
-      <button disabled={busy || !title.trim() || !text.trim()}>Добавить</button>
+      <h2>Новая история</h2>
+      <label className="field">
+        Название
+        <input value={title} onChange={(e) => setTitle(e.target.value)} />
+      </label>
+      <label className="field">
+        Текст истории
+        <textarea rows={8} value={text} onChange={(e) => setText(e.target.value)} />
+      </label>
+      <button type="submit" disabled={busy || !title.trim() || !text.trim()}>
+        Создать
+      </button>
     </form>
   );
 }

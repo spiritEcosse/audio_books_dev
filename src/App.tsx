@@ -1,20 +1,33 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type MediaInfo, type ModelsInfo, type ProfilesInfo, type Story, type StoryDetail, type StorySettings } from "./api";
 import { Chat } from "./Chat";
-import { MediaPanel } from "./MediaPanel";
+import { Drawer } from "./Drawer";
+import { Modal } from "./Modal";
+import { ModelPicker } from "./ModelPicker";
+import { Revisions } from "./Revisions";
+import { SceneList, type SceneFocus } from "./SceneList";
+import { StoryForm } from "./StoryForm";
+import { StoryList } from "./StoryList";
+import { StorySettingsPanel } from "./StorySettingsPanel";
+import { overTarget, storyChip } from "./storyChip";
+import { VideoPanel } from "./VideoPanel";
 import { YoutubePanel } from "./YoutubePanel";
 import { YoutubeSettings } from "./YoutubeSettings";
 import { type MediaBusy, type MediaChange } from "./mediaCost";
-import { Revisions } from "./Revisions";
-import { ModelPicker } from "./ModelPicker";
-import { SceneList } from "./SceneList";
-import { StoryForm } from "./StoryForm";
-import { StorySettingsPanel } from "./StorySettingsPanel";
 import "./App.css";
 
 const QUEUE_POLL_MS = 3000;
 
 const GENERIC_BUSY: MediaBusy = { key: "media", label: "Выполняю…" };
+
+const SPLIT_REQUEST = "Разбей историю на сцены";
+
+type Tab = "story" | "video" | "youtube";
+const TABS: readonly (readonly [Tab, string])[] = [
+  ["story", "История"],
+  ["video", "Видео"],
+  ["youtube", "YouTube"],
+];
 
 function errorMessage(err: unknown): string {
   return typeof err === "string" ? err : String(err);
@@ -29,10 +42,18 @@ export default function App() {
   const [profiles, setProfiles] = useState<ProfilesInfo | null>(null);
   const [media, setMedia] = useState<MediaInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [inSettings, setInSettings] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsOpened, setSettingsOpened] = useState(false);
   const [channelsKey, setChannelsKey] = useState(0);
   const [mediaOps, setMediaOps] = useState<readonly MediaBusy[]>([]);
+  const [navOpen, setNavOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [tab, setTab] = useState<Tab>("story");
+  const [withMedia, setWithMedia] = useState(false);
+  const [storyPanelOpen, setStoryPanelOpen] = useState(false);
+  const [focus, setFocus] = useState<SceneFocus | null>(null);
+  const [uploadLabel, setUploadLabel] = useState<string | null>(null);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setError(null);
@@ -45,11 +66,14 @@ export default function App() {
 
   const openSettings = () => {
     setSettingsOpened(true);
-    setInSettings(true);
+    setSettingsOpen(true);
   };
+
   const showStory = (id: number) => {
-    setInSettings(false);
     setSelectedId(id);
+    setFocus(null);
+    setStoryPanelOpen(false);
+    setUploadLabel(null);
   };
 
   const reloadStories = useCallback(
@@ -117,6 +141,8 @@ export default function App() {
     run(async () => {
       const story = await api.createStory(title, text);
       await reloadStories();
+      setCreating(false);
+      setTab("story");
       showStory(story.id);
     });
 
@@ -145,104 +171,189 @@ export default function App() {
       }
     });
 
+  const openScene = (id: number) => {
+    setTab("story");
+    setWithMedia(true);
+    setFocus({ id });
+  };
+
+  const busy = pendingText !== null;
+  const storyMedia = detail && media?.story_id === detail.story.id ? media : null;
+
   return (
-    <div className="layout">
-      <aside>
-        <ModelPicker
-          models={models}
-          disabled={pendingText !== null}
-          onChange={(id) => void changeModel(id)}
-        />
-        <h2>Истории</h2>
-        <ul className="stories">
-          {stories.map((story) => (
-            <li key={story.id} className={!inSettings && story.id === selectedId ? "active" : ""}>
-              <button className="link" onClick={() => showStory(story.id)}>
-                {story.title}
+    <div className="app">
+      <Drawer side="left" label="Истории" open={navOpen} onToggle={() => setNavOpen((open) => !open)}>
+        <nav className="nav" aria-label="Истории">
+          <button type="button" onClick={() => setCreating(true)}>
+            + Новая история
+          </button>
+          <StoryList stories={stories} selectedId={selectedId} onSelect={showStory} onDelete={(id) => void remove(id)} />
+          <ModelPicker models={models} disabled={busy} onChange={(id) => void changeModel(id)} />
+          <button type="button" className="ghost nav-settings" onClick={openSettings}>
+            Настройки
+          </button>
+        </nav>
+      </Drawer>
+
+      <main className="stage">
+        <header className="topbar">
+          <h1>{detail?.story.title ?? "Аудиокниги"}</h1>
+          {detail && (
+            <>
+              <button
+                type="button"
+                className={`story-chip${overTarget(detail.settings, detail.stats) ? " over" : ""}`}
+                aria-expanded={storyPanelOpen}
+                title="Настройки истории"
+                onClick={() => setStoryPanelOpen((open) => !open)}
+              >
+                {storyChip(detail.settings, detail.stats, profiles)} ▾
               </button>
-              <button className="danger" onClick={() => remove(story.id)} aria-label="Удалить">
-                ×
-              </button>
-            </li>
+              <span className="spacer" />
+              {tab === "story" && (
+                <button
+                  type="button"
+                  className="switch"
+                  aria-pressed={withMedia}
+                  title="Показать картинки и озвучку"
+                  onClick={() => setWithMedia((on) => !on)}
+                >
+                  Сцены
+                </button>
+              )}
+              <div className="tabs">
+                {TABS.map(([id, label]) => (
+                  <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}>
+                    {label}
+                    {id === "youtube" && uploadLabel && ` · ${uploadLabel}`}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </header>
+        <div className="banners">
+          {mediaOps.map((op) => (
+            <p key={op.key} className="busy-banner" role="status">
+              <span className="spinner" aria-hidden="true" /> {op.label}
+            </p>
           ))}
-        </ul>
-        <StoryForm onCreate={create} />
-        <button type="button" className="open-settings" aria-pressed={inSettings} onClick={openSettings}>
-          Настройки
-        </button>
-      </aside>
-      <main>
-        {mediaOps.map((op) => (
-          <p key={op.key} className="busy-banner" role="status">
-            <span className="spinner" aria-hidden="true" /> {op.label}
-          </p>
-        ))}
-        {error && <p className="error">{error}</p>}
-        {settingsOpened && (
-          <YoutubeSettings visible={inSettings} onChange={() => setChannelsKey((key) => key + 1)} />
-        )}
+          {error && <p className="error" role="alert">{error}</p>}
+        </div>
         {detail ? (
-          // Hidden, not removed, so that the chat draft and running progress survive a visit to the settings.
-          <div className="workspace" hidden={inSettings}>
-            <div className="scenes-pane">
-              <h1>{detail.story.title}</h1>
+          <>
+            {storyPanelOpen && (
               <StorySettingsPanel
                 settings={detail.settings}
                 stats={detail.stats}
                 profiles={profiles}
-                disabled={pendingText !== null}
+                disabled={busy}
                 onChange={(next) => void changeSettings(next)}
               />
-              <details className="story-text">
-                <summary>Текст истории</summary>
-                <p>{detail.story.text}</p>
-              </details>
-              <Revisions
+            )}
+            {/* Tabs are hidden, not removed, so that running progress and unsaved fields survive. */}
+            <div className="tab-page" hidden={tab !== "story"}>
+              <SceneList
+                key={detail.story.id}
                 storyId={detail.story.id}
-                refreshKey={detail}
-                disabled={pendingText !== null}
-                onRestore={(id) => void applyDetail(() => api.restoreRevision(id))}
+                scenes={detail.scenes}
+                media={storyMedia}
+                withMedia={withMedia}
+                focus={focus}
+                disabled={busy}
+                busy={mediaOps}
+                onMediaChange={changeMedia}
+                footer={
+                  <>
+                    <details className="panel">
+                      <summary>Текст истории</summary>
+                      <p className="source-text">{detail.story.text}</p>
+                    </details>
+                    <Revisions
+                      storyId={detail.story.id}
+                      refreshKey={detail}
+                      disabled={busy}
+                      onRestore={(id) => void applyDetail(() => api.restoreRevision(id))}
+                    />
+                  </>
+                }
+                empty={
+                  <div className="empty-story">
+                    <h2>Сцен пока нет</h2>
+                    <p className="muted">
+                      Это исходный текст. Claude разобьёт его на сцены: у каждой будет текст для озвучки и промпт
+                      картинки. Картинки и озвучка при этом не запускаются.
+                    </p>
+                    <p className="source-text panel">{detail.story.text}</p>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setChatOpen(true);
+                        void send(SPLIT_REQUEST);
+                      }}
+                    >
+                      {busy ? "Claude разбивает на сцены…" : "Разбить на сцены"}
+                    </button>
+                  </div>
+                }
               />
-              {media && media.story_id === detail.story.id && (
-                <MediaPanel
-                  media={media}
+            </div>
+            <div className="tab-page scroll" hidden={tab !== "video"}>
+              {storyMedia && (
+                <VideoPanel
+                  key={detail.story.id}
+                  media={storyMedia}
                   scenes={detail.scenes}
-                  disabled={pendingText !== null}
+                  disabled={busy}
                   busy={mediaOps}
                   onChange={changeMedia}
+                  onOpenScene={openScene}
                 />
               )}
-              {media && media.story_id === detail.story.id && (
+            </div>
+            <div className="tab-page scroll" hidden={tab !== "youtube"}>
+              {storyMedia && (
                 <YoutubePanel
                   key={detail.story.id}
                   storyId={detail.story.id}
-                  videosKey={media.video ?? ""}
+                  videosKey={storyMedia.video ?? ""}
                   channelsKey={channelsKey}
                   onOpenSettings={openSettings}
+                  onProgress={setUploadLabel}
                 />
               )}
-              <SceneList
-                storyId={detail.story.id}
-                scenes={detail.scenes}
-                media={media && media.story_id === detail.story.id ? media : null}
-                disabled={pendingText !== null}
-                busy={mediaOps}
-                onMediaChange={changeMedia}
-              />
             </div>
-            <Chat
-              messages={detail.messages}
-              pendingText={pendingText}
-              busy={pendingText !== null}
-              onSend={send}
-              onAccept={(id) => void applyDetail(() => api.acceptProposal(id))}
-              onReject={(id) => void applyDetail(() => api.rejectProposal(id))}
-            />
-          </div>
+          </>
         ) : (
-          !inSettings && <p className="muted">Выберите или добавьте историю.</p>
+          <p className="placeholder muted">Выберите историю слева или добавьте новую.</p>
         )}
       </main>
+
+      <Drawer side="right" label="Чат" open={chatOpen} onToggle={() => setChatOpen((open) => !open)}>
+        {detail ? (
+          <Chat
+            key={detail.story.id}
+            messages={detail.messages}
+            pendingText={pendingText}
+            busy={busy}
+            onSend={send}
+            onAccept={(id) => void applyDetail(() => api.acceptProposal(id))}
+            onReject={(id) => void applyDetail(() => api.rejectProposal(id))}
+          />
+        ) : (
+          <p className="placeholder muted">Выберите историю.</p>
+        )}
+      </Drawer>
+
+      <Modal label="Новая история" open={creating} onClose={() => setCreating(false)}>
+        <StoryForm onCreate={create} />
+      </Modal>
+      <Modal label="Настройки" open={settingsOpen} onClose={() => setSettingsOpen(false)}>
+        {settingsOpened && (
+          <YoutubeSettings visible={settingsOpen} onChange={() => setChannelsKey((key) => key + 1)} />
+        )}
+      </Modal>
     </div>
   );
 }
