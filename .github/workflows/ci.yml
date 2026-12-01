@@ -42,6 +42,13 @@ jobs:
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
+      # The script still runs on a cache hit: it verifies the checksums and downloads only what fails them.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            src-tauri/resources/upscayl/upscayl-bin
+            src-tauri/resources/upscayl/models
+          key: upscayl-${{ runner.os }}-${{ hashFiles('scripts/fetch-upscayl.sh') }}
       - run: scripts/fetch-upscayl.sh
       - run: pnpm tauri build --bundles app
       # tar keeps the executable bits that a plain artifact upload drops.
