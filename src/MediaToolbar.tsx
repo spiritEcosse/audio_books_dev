@@ -3,6 +3,7 @@ import { api, type MediaInfo, type Scene } from "./api";
 import { BusyButton } from "./BusyButton";
 import { Characters } from "./Characters";
 import { findAsset, type MediaBusy, type MediaChange, formatCredits, summarize } from "./mediaCost";
+import { VoiceSamples } from "./VoiceSamples";
 
 interface Props {
   media: MediaInfo;
@@ -146,6 +147,7 @@ export function MediaToolbar(props: Props) {
         </label>
         <span className="small voice-about">{voice?.description}</span>
         {voice && <audio className="voice-preview" controls preload="none" src={voice.preview_url} />}
+        <VoiceSamples voices={media.voices} />
         <label className="inline">
           Картинки
           <select
@@ -166,7 +168,8 @@ export function MediaToolbar(props: Props) {
           <div className="library-body">
             <Characters media={media} disabled={locked} onChange={onChange} />
             <p className="muted small">
-              Картинки сцен 1+ берут за образец картинку сцены 1 и свой референс. Цены — оценка на{" "}
+              Образец стиля — картинка первой сцены, у которой есть картинка или промпт (пока нет персонажей); остальные
+              сцены берут её и свой референс. Цены — оценка на{" "}
               {media.prices_measured_on}, озвучка ≈{media.speech_credits_per_char} кр. за символ. Файлы:{" "}
               {media.media_dir}
             </p>

@@ -243,6 +243,10 @@ pub fn init(conn: &Connection) -> Result<(), AppError> {
     ensure_column(conn, "scene_assets", "started_at", "TEXT")?;
     ensure_column(conn, "scene_assets", "session_id", "TEXT")?;
     ensure_column(conn, "scene_assets", "flow_id", "TEXT")?;
+    // What `file_path` was made from while the row describes a newer request (see `media::request_asset`).
+    ensure_column(conn, "scene_assets", "file_source", "TEXT")?;
+    ensure_column(conn, "scene_assets", "file_model_id", "TEXT")?;
+    ensure_column(conn, "scene_assets", "file_voice_id", "TEXT")?;
     ensure_column(conn, "parked_scenes", "scene_id", "INTEGER")?;
     ensure_column(conn, "pending_notes", "kind", "TEXT")?;
     Ok(())

@@ -208,6 +208,8 @@ fn set_story_settings(
         profile,
     };
     db::set_story_settings(&conn, id, &settings)?;
+    // The profile decides the voice of a story that has none chosen.
+    media::retarget_queued(&conn, id)?;
     db::delete_session(&conn, id)?;
     load_detail(&conn, id)
 }
@@ -433,13 +435,19 @@ async fn estimate_audio_queue(
     from: Option<i64>,
     to: Option<i64>,
 ) -> Result<MediaInfo, AppError> {
-    let items: Vec<audio_queue::QueuedAudio> = {
+    // One lock, so that `asked` describes exactly what is sent to be priced: a row that changes while Claude is
+    // pricing (another voice or model, say) must not get the price.
+    let (items, asked, tracked) = {
         let conn = state.conn()?;
         db::get_story(&conn, story_id)?;
-        audio_queue::queued_audio(&conn, story_id)?
+        let items: Vec<audio_queue::QueuedAudio> = audio_queue::queued_audio(&conn, story_id)?
             .into_iter()
             .filter(|item| in_range(item.position, from, to) && item.estimate_credits.is_none())
-            .collect()
+            .collect();
+        let positions: Vec<i64> = items.iter().map(|item| item.position).collect();
+        let asked = media_queue::queued_rows(&conn, story_id, media::KIND_AUDIO)?;
+        let tracked = media_queue::Tracked::new(&conn, story_id, media::KIND_AUDIO, &positions)?;
+        (items, asked, tracked)
     };
     if items.is_empty() {
         // Pricing a whole story with nothing to price is a no-op; asking about one scene is a mistake.
@@ -451,22 +459,20 @@ async fn estimate_audio_queue(
             "no unpriced narration is waiting for this scene",
         ));
     }
-    let tracked = {
-        let positions: Vec<i64> = items.iter().map(|item| item.position).collect();
-        let conn = state.conn()?;
-        media_queue::Tracked::new(&conn, story_id, media::KIND_AUDIO, &positions)?
-    };
     let workspace = state.workspace.clone();
     let estimates =
         tauri::async_runtime::spawn_blocking(move || audio_queue::estimate(&workspace, &items))
             .await
             .map_err(|e| AppError::new(format!("estimate task failed: {e}")))??;
     let conn = state.conn()?;
-    let mut current = Vec::new();
-    for (position, credits) in estimates {
-        current.extend(tracked.now(&conn, position)?.map(|now| (now, credits)));
-    }
-    media_queue::save_estimates(&conn, story_id, media::KIND_AUDIO, &current)?;
+    media_queue::save_estimates(
+        &conn,
+        story_id,
+        media::KIND_AUDIO,
+        &asked,
+        &tracked,
+        &estimates,
+    )?;
     load_media(&state, &conn, story_id)
 }
 
@@ -658,13 +664,19 @@ async fn estimate_image_queue(
     from: Option<i64>,
     to: Option<i64>,
 ) -> Result<MediaInfo, AppError> {
-    let items: Vec<image_queue::QueuedImage> = {
+    // One lock, so that `asked` describes exactly what is sent to be priced: a row that changes while Claude is
+    // pricing (another voice or model, say) must not get the price.
+    let (items, asked, tracked) = {
         let conn = state.conn()?;
         db::get_story(&conn, story_id)?;
-        image_queue::queued_images(&conn, story_id)?
+        let items: Vec<image_queue::QueuedImage> = image_queue::queued_images(&conn, story_id)?
             .into_iter()
             .filter(|item| in_range(item.position, from, to) && item.estimate_credits.is_none())
-            .collect()
+            .collect();
+        let positions: Vec<i64> = items.iter().map(|item| item.position).collect();
+        let asked = media_queue::queued_rows(&conn, story_id, media::KIND_IMAGE)?;
+        let tracked = media_queue::Tracked::new(&conn, story_id, media::KIND_IMAGE, &positions)?;
+        (items, asked, tracked)
     };
     if items.is_empty() {
         if from.is_none() && to.is_none() {
@@ -673,28 +685,26 @@ async fn estimate_image_queue(
         }
         return Err(AppError::new("no unpriced image is waiting for this scene"));
     }
-    let tracked = {
-        let positions: Vec<i64> = items.iter().map(|item| item.position).collect();
-        let conn = state.conn()?;
-        media_queue::Tracked::new(&conn, story_id, media::KIND_IMAGE, &positions)?
-    };
     let workspace = state.workspace.clone();
     let estimates =
         tauri::async_runtime::spawn_blocking(move || image_queue::estimate(&workspace, &items))
             .await
             .map_err(|e| AppError::new(format!("estimate task failed: {e}")))??;
     let conn = state.conn()?;
-    let mut current = Vec::new();
-    for (position, credits) in estimates {
-        current.extend(tracked.now(&conn, position)?.map(|now| (now, credits)));
-    }
-    media_queue::save_estimates(&conn, story_id, media::KIND_IMAGE, &current)?;
+    media_queue::save_estimates(
+        &conn,
+        story_id,
+        media::KIND_IMAGE,
+        &asked,
+        &tracked,
+        &estimates,
+    )?;
     load_media(&state, &conn, story_id)
 }
 
-/// Generates the queued images that already have an exact price (one take each), with scene 0 and the
-/// scene's custom reference wired in. Scene 0 goes first, so the other scenes use its new image as their
-/// anchor; if it fails or is still running, the rest stay queued. Spends credits.
+/// Generates the queued images that already have an exact price (one take each), with the anchor image and the
+/// scene's custom reference wired in. The anchor scene (`image_queue::anchor_position`) goes first, so the other
+/// scenes use its new image; if it fails or is still running, the rest stay queued. Spends credits.
 #[tauri::command]
 async fn generate_image_queue(
     state: State<'_, AppState>,
@@ -707,11 +717,12 @@ async fn generate_image_queue(
         let items: Vec<image_queue::QueuedImage> = {
             let conn = state.conn()?;
             db::get_story(&conn, story_id)?;
+            let anchor = image_queue::anchor_position(&conn, story_id)?;
             image_queue::queued_images(&conn, story_id)?
                 .into_iter()
                 .filter(|item| {
                     in_range(item.position, from, to)
-                        && (item.position == image_queue::ANCHOR_POSITION) == anchor_batch
+                        && (Some(item.position) == anchor) == anchor_batch
                 })
                 .collect()
         };
@@ -730,9 +741,10 @@ async fn generate_image_queue(
         .await?;
         if anchor_batch {
             let conn = state.conn()?;
+            let anchor = image_queue::anchor_position(&conn, story_id)?;
             let anchor_done = media::list_assets(&conn, story_id)?.iter().any(|a| {
                 a.kind == media::KIND_IMAGE
-                    && a.position == image_queue::ANCHOR_POSITION
+                    && Some(a.position) == anchor
                     && a.status == media::STATUS_READY
             });
             if !anchor_done {
@@ -1109,6 +1121,8 @@ pub fn run() {
 
             let conn = Connection::open(data_dir.join("audiobooks.db"))?;
             db::init(&conn)?;
+            // Requests queued by an older build may still name a voice or model the user has since changed.
+            media::retarget_all_queued(&conn)?;
             app.manage(AppState {
                 db: Mutex::new(conn),
                 workspace: data_dir,

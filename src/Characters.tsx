@@ -50,7 +50,7 @@ export function Characters({ media, disabled, onChange }: Props) {
       <strong>Персонажи ({media.characters.length})</strong>
       <p className="muted small">
         Картинка персонажа уходит в генерацию каждой сцены как референс. В строке сцены её можно выключить. Пока
-        есть персонажи, картинка сцены 1 как образец стиля не используется.
+        есть персонажи, образец стиля (картинка первой сцены, у которой есть картинка или промпт) не используется.
       </p>
       <ul>
         {media.characters.map((character) => (

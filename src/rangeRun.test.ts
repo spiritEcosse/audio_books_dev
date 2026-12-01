@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { MediaInfo, Scene, SceneAsset } from "./api";
-import { allCost, rangeBounds, rangeCost } from "./rangeRun";
+import { RANGE_KEY, allCost, keepsPlan, rangeBounds, rangeCost } from "./rangeRun";
 
 const scenes: Scene[] = [0, 1, 2].map((position) => ({
   id: position + 1,
@@ -36,5 +36,23 @@ describe("range runs", () => {
     const empty = [{ id: 9, position: 0, text: " ", image_prompt: "" }];
 
     expect(allCost(media([]), empty, 0, 0).count).toBe(0);
+  });
+});
+
+describe("a priced run waiting for the go-ahead", () => {
+  const op = (key: string) => ({ key, label: "" });
+
+  test("stays while there is something to run or while it is being queued", () => {
+    expect(keepsPlan(2, [])).toBe(true);
+    expect(keepsPlan(0, [op(RANGE_KEY)])).toBe(true);
+  });
+
+  test("is dropped when nothing is left to run", () => {
+    expect(keepsPlan(0, [])).toBe(false);
+    expect(keepsPlan(0, [op("panel:refresh")])).toBe(false);
+  });
+
+  test("is dropped when a single row is worked on", () => {
+    expect(keepsPlan(2, [op("audio:1")])).toBe(false);
   });
 });

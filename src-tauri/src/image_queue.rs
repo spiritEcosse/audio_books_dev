@@ -1,7 +1,7 @@
 //! Image generation driven from the app: prices and generates the queued scene images through Claude's
 //! ElevenLabs connector (headless `claude -p`). The references of a scene are uploaded and wired into its
 //! generation: the pictures of the story's characters (those not switched off for the scene) or, when the
-//! story has none, the scene 0 image as a style anchor; then the scene's own custom reference. Claude
+//! story has none, the image of the anchor scene (see `anchor_position`) as a style anchor; then the scene's own custom reference. Claude
 //! only calls the ElevenLabs tools; the app sends the files itself (a headless run has no shell).
 
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::characters;
 use crate::claude;
 use crate::collect::{self, PendingItem, StartReport};
+use crate::db;
 use crate::error::AppError;
 use crate::media::{self, KIND_IMAGE};
 use crate::media_queue::{self, CONNECTOR_TOOLS, ItemResult, MEDIA_MODEL};
@@ -20,7 +21,6 @@ const ESTIMATE_BASE_TURNS: u32 = 6;
 const UPLOAD_BASE_TURNS: u32 = 6;
 const TURNS_PER_ITEM: u32 = 3;
 const MAX_REFERENCE_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
-pub const ANCHOR_POSITION: i64 = 0;
 
 const ESTIMATE_SYSTEM: &str = r#"You operate ElevenLabs tools only and never any other tool. Follow the steps exactly.
 1. Call creative_create_flow once and remember its flow_id.
@@ -44,27 +44,47 @@ pub struct QueuedImage {
     pub prompt: String,
     pub model_id: String,
     pub estimate_credits: Option<f64>,
-    /// Files to wire in as references: the characters of the scene, else the scene 0 anchor (for other scenes),
+    /// Files to wire in as references: the characters of the scene, else the anchor image (for other scenes),
     /// and the scene's own custom one.
     pub references: Vec<PathBuf>,
 }
 
-/// The scene 0 image to use as the style reference. A scene 0 that is queued again still has its previous file
+/// The scene whose image sets the style: the first one with an image or a prompt to make it from (blank scenes
+/// before it are skipped).
+pub fn anchor_position(conn: &Connection, story_id: i64) -> Result<Option<i64>, AppError> {
+    let assets = media::list_assets(conn, story_id)?;
+    Ok(db::list_scenes(conn, story_id)?
+        .into_iter()
+        .find(|scene| {
+            !scene.image_prompt.trim().is_empty()
+                || assets.iter().any(|a| {
+                    a.position == scene.position && a.kind == KIND_IMAGE && a.file_path.is_some()
+                })
+        })
+        .map(|scene| scene.position))
+}
+
+/// The anchor image to use as the style reference. An anchor scene that is queued again still has its previous file
 /// (it stays until the new one replaces it), and that file is the style the user approved, so the status does not matter.
-fn anchor_image(conn: &Connection, story_id: i64) -> Result<Option<PathBuf>, AppError> {
+fn anchor_image(
+    conn: &Connection,
+    story_id: i64,
+    position: Option<i64>,
+) -> Result<Option<PathBuf>, AppError> {
     Ok(media::list_assets(conn, story_id)?
         .into_iter()
-        .find(|a| a.position == ANCHOR_POSITION && a.kind == KIND_IMAGE)
+        .find(|a| Some(a.position) == position && a.kind == KIND_IMAGE)
         .and_then(|a| a.file_path)
         .map(PathBuf::from))
 }
 
 /// Queued images that generation has not started for yet, in scene order, with their references.
 pub fn queued_images(conn: &Connection, story_id: i64) -> Result<Vec<QueuedImage>, AppError> {
-    // With characters, their pictures carry the look of the story; the scene 0 anchor would only pull every scene
+    // With characters, their pictures carry the look of the story; the anchor would only pull every scene
     // towards the composition and style of that one picture.
+    let anchor_scene = anchor_position(conn, story_id)?;
     let anchor = if characters::list(conn, story_id)?.is_empty() {
-        anchor_image(conn, story_id)?
+        anchor_image(conn, story_id, anchor_scene)?
     } else {
         None
     };
@@ -73,7 +93,7 @@ pub fn queued_images(conn: &Connection, story_id: i64) -> Result<Vec<QueuedImage
         .into_iter()
         .map(|row| {
             let mut references: Vec<PathBuf> = Vec::new();
-            if row.position != ANCHOR_POSITION {
+            if Some(row.position) != anchor_scene {
                 references.extend(anchor.clone());
             }
             references.extend(characters::files_for_scene(conn, story_id, row.position)?);
@@ -460,6 +480,30 @@ mod tests {
             items[1].references,
             [PathBuf::from("/c/tembo.png"), PathBuf::from("/c/owl.png")]
         );
+    }
+
+    #[test]
+    fn a_blank_first_scene_passes_the_anchor_to_the_next_one() {
+        let (conn, story) = setup();
+        conn.execute("UPDATE scenes SET image_prompt = '' WHERE position = 0", [])
+            .unwrap();
+        for position in 1..3 {
+            media::request_asset(&conn, story, position, KIND_IMAGE).unwrap();
+        }
+        conn.execute(
+            "UPDATE scene_assets SET file_path = '/m/one.webp' WHERE position = 1",
+            [],
+        )
+        .unwrap();
+
+        let items = queued_images(&conn, story).unwrap();
+
+        assert_eq!(anchor_position(&conn, story).unwrap(), Some(1));
+        assert!(
+            items[0].references.is_empty(),
+            "the anchor never references itself"
+        );
+        assert_eq!(items[1].references, [PathBuf::from("/m/one.webp")]);
     }
 
     #[test]

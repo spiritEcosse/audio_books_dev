@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type MediaInfo, type ModelsInfo, type ProfilesInfo, type Scene, type Story, type StoryDetail, type StorySettings } from "./api";
 import { Chat } from "./Chat";
 import { Drawer } from "./Drawer";
+import { MediaGate } from "./mediaGate";
 import { Modal } from "./Modal";
 import { ModelPicker } from "./ModelPicker";
 import { Revisions } from "./Revisions";
@@ -9,6 +10,7 @@ import { type Draft, type DraftStore, followScenes, remapMedia, sceneLockReason,
 import { SceneList, type SceneChange, type SceneFocus } from "./SceneList";
 import { StoryForm } from "./StoryForm";
 import { StoryList } from "./StoryList";
+import { detailToShow, type PendingMessage, unsavedText, withStoryEntry } from "./storyDetail";
 import { StorySettingsPanel } from "./StorySettingsPanel";
 import { overTarget, storyChip } from "./storyChip";
 import { VideoPanel } from "./VideoPanel";
@@ -31,6 +33,12 @@ interface LoadedMedia {
   readonly scenes: readonly Scene[];
 }
 
+/** The story on screen; its id is null while none is loaded. */
+interface ShownStory {
+  readonly storyId: number | null;
+  readonly scenes: readonly Scene[];
+}
+
 type Tab = "story" | "video" | "youtube";
 const TABS: readonly (readonly [Tab, string])[] = [
   ["story", "История"],
@@ -46,11 +54,16 @@ export default function App() {
   const [stories, setStories] = useState<readonly Story[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<StoryDetail | null>(null);
-  const [pendingText, setPendingText] = useState<string | null>(null);
+  /** Chat messages waiting for Claude, by story id. */
+  const [pending, setPending] = useState<ReadonlyMap<number, PendingMessage>>(new Map());
+  /** Why the last chat message of a story failed, by story id. */
+  const [chatErrors, setChatErrors] = useState<ReadonlyMap<number, string>>(new Map());
+  const selectedRef = useRef<number | null>(null);
   const [models, setModels] = useState<ModelsInfo | null>(null);
   const [profiles, setProfiles] = useState<ProfilesInfo | null>(null);
   const [media, setMedia] = useState<LoadedMedia | null>(null);
-  const scenesRef = useRef<readonly Scene[]>([]);
+  const shownRef = useRef<ShownStory>({ storyId: null, scenes: [] });
+  const [mediaGate] = useState(() => new MediaGate());
   const sceneOpRef = useRef(false);
   const [sceneOpRunning, setSceneOpRunning] = useState(false);
   const [draftStore, setDraftStore] = useState<DraftStore>(new Map());
@@ -77,13 +90,23 @@ export default function App() {
     }
   }, []);
 
+  const select = (id: number | null) => {
+    // At once, so that an answer arriving before the next render is already checked against it.
+    selectedRef.current = id;
+    setSelectedId(id);
+  };
+
+  const showDetail = useCallback((incoming: StoryDetail) => {
+    setDetail((current) => detailToShow(current, incoming, selectedRef.current));
+  }, []);
+
   const openSettings = () => {
     setSettingsOpened(true);
     setSettingsOpen(true);
   };
 
   const showStory = (id: number) => {
-    setSelectedId(id);
+    select(id);
     setFocus(null);
     setStoryPanelOpen(false);
     setUploadLabel(null);
@@ -109,7 +132,7 @@ export default function App() {
   const changeSettings = (settings: StorySettings) =>
     run(async () => {
       if (selectedId === null) return;
-      setDetail(await api.setStorySettings(selectedId, settings));
+      showDetail(await api.setStorySettings(selectedId, settings));
     });
 
   const changeModel = (id: string) =>
@@ -121,19 +144,30 @@ export default function App() {
   useEffect(() => {
     setDetail(null);
     if (selectedId === null) return;
-    void run(async () => setDetail(await api.getStory(selectedId)));
-  }, [selectedId, run]);
+    void run(async () => showDetail(await api.getStory(selectedId)));
+  }, [selectedId, run, showDetail]);
 
   const detailStoryId = detail?.story.id ?? null;
   useEffect(() => {
-    scenesRef.current = detail?.scenes ?? [];
+    shownRef.current = { storyId: detail?.story.id ?? null, scenes: detail?.scenes ?? [] };
   }, [detail]);
 
+  const showMedia = useCallback(
+    (info: MediaInfo, stamp: number, scenes: readonly Scene[]) => {
+      if (mediaGate.accept(stamp, info.story_id, shownRef.current.storyId)) setMedia({ info, scenes });
+    },
+    [mediaGate],
+  );
+
   // A read is tagged with the scene list it was asked for: if scenes move meanwhile, it is re-keyed on show.
-  const readMedia = useCallback(async (storyId: number) => {
-    const scenes = scenesRef.current;
-    setMedia({ info: await api.getMedia(storyId), scenes });
-  }, []);
+  const readMedia = useCallback(
+    async (storyId: number) => {
+      const { scenes } = shownRef.current;
+      const stamp = mediaGate.stamp();
+      showMedia(await api.getMedia(storyId), stamp, scenes);
+    },
+    [mediaGate, showMedia],
+  );
 
   useEffect(() => {
     if (detailStoryId === null) {
@@ -143,15 +177,17 @@ export default function App() {
     void run(() => readMedia(detailStoryId));
   }, [detail, detailStoryId, readMedia, run]);
 
-  // Claude fulfils queued requests outside the app, so keep checking while any are pending.
+  // Claude fulfils queued requests outside the app, so keep checking while any are pending. A running
+  // operation also changes rows (queued, generating) long before it returns.
   const hasQueued = media?.info.assets.some((asset) => asset.status === "requested") ?? false;
+  const polling = hasQueued || mediaOps.length > 0;
   useEffect(() => {
-    if (!hasQueued || detailStoryId === null) return;
+    if (!polling || detailStoryId === null) return;
     const timer = setInterval(() => {
       readMedia(detailStoryId).catch((err) => setError(errorMessage(err)));
     }, QUEUE_POLL_MS);
     return () => clearInterval(timer);
-  }, [hasQueued, detailStoryId, readMedia]);
+  }, [polling, detailStoryId, readMedia]);
 
   const changeMedia: MediaChange = (action, busy = GENERIC_BUSY) => {
     // A copy, so that one of two identical operations finishing does not unlock the other.
@@ -159,8 +195,19 @@ export default function App() {
     setMediaOps((ops) => [...ops, running]);
     // Scenes cannot be moved by hand meanwhile, and a chat reply is applied before the backend answers here.
     void run(async () => {
-      const info = await action();
-      setMedia({ info, scenes: scenesRef.current });
+      try {
+        const info = await action();
+        showMedia(info, mediaGate.stamp(), shownRef.current.scenes);
+      } catch (err) {
+        // Earlier steps may have succeeded (queued, then failed to generate), so show what is stored.
+        const { storyId } = shownRef.current;
+        if (storyId !== null) {
+          readMedia(storyId).catch(() => {
+            // The action's own error is the one to show.
+          });
+        }
+        throw err;
+      }
     }).finally(() => setMediaOps((ops) => ops.filter((op) => op !== running)));
   };
 
@@ -171,8 +218,7 @@ export default function App() {
     setError(null);
     try {
       const result = await action();
-      // Another story may have been opened meanwhile.
-      setDetail((current) => (current?.story.id === result.detail.story.id ? result.detail : current));
+      showDetail(result.detail);
       return result;
     } catch (err) {
       setError(errorMessage(err));
@@ -196,27 +242,35 @@ export default function App() {
     run(async () => {
       await api.deleteStory(id);
       setDraftStore((current) => new Map([...current].filter(([storyId]) => storyId !== id)));
-      if (selectedId === id) setSelectedId(null);
+      // The id can be given to a new story.
+      setChatErrors((current) => withStoryEntry(current, id, null));
+      if (selectedRef.current === id) select(null);
       await reloadStories();
     });
 
   const applyDetail = (action: () => Promise<StoryDetail>) =>
-    run(async () => setDetail(await action()));
+    run(async () => showDetail(await action()));
 
-  const send = (text: string) =>
-    run(async () => {
-      if (selectedId === null) return;
-      setPendingText(text);
+  const send = async (text: string) => {
+    if (selectedId === null) return;
+    const storyId = selectedId;
+    const afterId = Math.max(0, ...(detail?.messages.map((message) => message.id) ?? []));
+    setChatErrors((current) => withStoryEntry(current, storyId, null));
+    setPending((current) => withStoryEntry(current, storyId, { text, afterId }));
+    try {
+      showDetail(await api.sendMessage(storyId, text));
+    } catch (err) {
+      setChatErrors((current) => withStoryEntry(current, storyId, errorMessage(err)));
+      // The user message is saved even when Claude fails, so show what is stored.
       try {
-        setDetail(await api.sendMessage(selectedId, text));
-      } catch (err) {
-        // The user message is saved even when Claude fails, so show what is stored.
-        setDetail(await api.getStory(selectedId));
-        throw err;
-      } finally {
-        setPendingText(null);
+        showDetail(await api.getStory(storyId));
+      } catch {
+        // The failed send is the error to show.
       }
-    });
+    } finally {
+      setPending((current) => withStoryEntry(current, storyId, null));
+    }
+  };
 
   const openScene = (id: number) => {
     setTab("story");
@@ -224,7 +278,10 @@ export default function App() {
     setFocus({ id });
   };
 
-  const busy = pendingText !== null;
+  // Only the story on screen: another story's answer does not hold this one back.
+  const pendingMessage = detail ? pending.get(detail.story.id) : undefined;
+  const busy = pendingMessage !== undefined;
+  const chatError = detail ? chatErrors.get(detail.story.id) : undefined;
   const storyMedia =
     detail && media?.info.story_id === detail.story.id ? remapMedia(media.info, media.scenes, detail.scenes) : null;
   const mediaLocked = busy || sceneOpRunning;
@@ -310,6 +367,18 @@ export default function App() {
             </p>
           ))}
           {error && <p className="error" role="alert">{error}</p>}
+          {detail && chatError !== undefined && (
+            <p className="error" role="alert">
+              Чат: {chatError}{" "}
+              <button
+                type="button"
+                className="linklike"
+                onClick={() => setChatErrors((current) => withStoryEntry(current, detail.story.id, null))}
+              >
+                Скрыть
+              </button>
+            </p>
+          )}
         </div>
         {detail ? (
           <>
@@ -318,7 +387,8 @@ export default function App() {
                 settings={detail.settings}
                 stats={detail.stats}
                 profiles={profiles}
-                disabled={busy}
+                // A profile change retargets queued narration to another voice, which a running operation would pay for.
+                disabled={busy || mediaOps.length > 0}
                 onChange={(next) => void changeSettings(next)}
               />
             )}
@@ -407,7 +477,7 @@ export default function App() {
           <Chat
             key={detail.story.id}
             messages={detail.messages}
-            pendingText={pendingText}
+            pendingText={unsavedText(pendingMessage, detail.messages)}
             busy={busy}
             onSend={send}
             onAccept={(id) => void applyDetail(() => api.acceptProposal(id))}

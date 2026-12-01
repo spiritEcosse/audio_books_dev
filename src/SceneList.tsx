@@ -2,7 +2,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AssetKind, type MediaInfo, type Scene, type StoryDetail } from "./api";
 import { BusyButton } from "./BusyButton";
 import { type MediaBusy, type MediaChange, formatCredits, rowLocked } from "./mediaCost";
-import { type RangeMode, allCost, queueAll, queueRange, rangeBounds, rangeCost } from "./rangeRun";
+import {
+  type RangeMode,
+  RANGE_KEY,
+  allCost,
+  keepsPlan,
+  queueAll,
+  queueRange,
+  rangeBounds,
+  rangeCost,
+} from "./rangeRun";
 import { MediaToolbar } from "./MediaToolbar";
 import { SceneCard, type DropSide } from "./SceneCard";
 import { type Draft, type Drafts, draftChanged, dropIndex, orphanedDrafts, sceneListKey, startDraft } from "./sceneEdit";
@@ -50,7 +59,6 @@ interface Undo {
   readonly listKey: string;
 }
 
-const RANGE_KEY = "range";
 const KIND_NAME: Record<AssetKind, string> = { image: "Картинки", audio: "Озвучка" };
 
 type RunKind = AssetKind | "all";
@@ -123,6 +131,7 @@ export function SceneList(props: Props) {
         ? allCost(media, scenes, plan.from, plan.to)
         : rangeCost(media, scenes, plan.kind, plan.from, plan.to)
       : null;
+  if (planCost && !keepsPlan(planCost.count, busy)) setPlan(null);
   const runPlan = () => {
     if (!plan) return;
     const { kind, from, to } = plan;
@@ -143,6 +152,11 @@ export function SceneList(props: Props) {
   const [opened, setOpened] = useState<Opened>(NONE_OPEN);
   const [revealed, setRevealed] = useState<SceneFocus | null>(null);
   const listRef = useRef<HTMLOListElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  // Hidden players must not go on sounding.
+  useEffect(() => {
+    if (!withMedia) toolsRef.current?.querySelectorAll("audio").forEach((player) => player.pause());
+  }, [withMedia]);
   useEffect(() => {
     if (!focus) return;
     setOpened({ all: false, ids: new Set([focus.id]) });
@@ -246,18 +260,21 @@ export function SceneList(props: Props) {
   const shownMedia = withMedia ? media : null;
   return (
     <>
-      {shownMedia && (
-        <MediaToolbar
-          media={shownMedia}
-          scenes={scenes}
-          disabled={disabled}
-          busy={busy}
-          showTags={showTags}
-          runTag={RANGE_KEY}
-          onShowTags={setShowTags}
-          onRunAll={startAll}
-          onChange={onMediaChange}
-        />
+      {/* Hidden, not removed, while the switch is off, so that a half-filled character survives. */}
+      {media && (
+        <div className="media-tools" ref={toolsRef} hidden={!withMedia}>
+          <MediaToolbar
+            media={media}
+            scenes={scenes}
+            disabled={disabled}
+            busy={busy}
+            showTags={showTags}
+            runTag={RANGE_KEY}
+            onShowTags={setShowTags}
+            onRunAll={startAll}
+            onChange={onMediaChange}
+          />
+        </div>
       )}
       {undoBar}
       {orphans}

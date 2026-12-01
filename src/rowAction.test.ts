@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SceneAsset } from "./api";
-import { rowAction } from "./rowAction";
+import { abandonOffer, generateOffer, rowAction } from "./rowAction";
 
 const asset = (over: Partial<SceneAsset>): SceneAsset => ({
   position: 0,
@@ -54,5 +54,37 @@ describe("rowAction", () => {
 
   it("does nothing while a generation is running", () => {
     expect(rowAction(asset({ status: "requested", in_progress: true }), 10)).toEqual({ kind: "running" });
+  });
+});
+
+describe("confirmation offers", () => {
+  const fresh = rowAction(undefined, 10);
+  const paid = rowAction(asset({ status: "requested", awaiting_result: true }), 10);
+  const basis = { source: "a fox", choice: "m" };
+
+  it("changes with the shown price and its exactness", () => {
+    const offer = generateOffer(fresh, false, basis);
+    expect(offer).not.toBeNull();
+    expect(generateOffer(rowAction(undefined, 12), false, basis)).not.toBe(offer);
+    const priced = rowAction(asset({ status: "requested", estimate_credits: 10 }), 10);
+    expect(generateOffer(priced, false, basis)).not.toBe(offer);
+  });
+
+  it("changes with the source and with the model or voice at the same price", () => {
+    const offer = generateOffer(fresh, false, basis);
+    expect(generateOffer(fresh, false, { ...basis, source: "a cat" })).not.toBe(offer);
+    expect(generateOffer(fresh, false, { ...basis, choice: "other" })).not.toBe(offer);
+  });
+
+  it("offers no generation on a locked or empty row, or when the button does something else", () => {
+    expect(generateOffer(fresh, true, basis)).toBeNull();
+    expect(generateOffer(fresh, false, { ...basis, source: "  " })).toBeNull();
+    expect(generateOffer(paid, false, basis)).toBeNull();
+  });
+
+  it("offers abandoning only a paid result on an unlocked row", () => {
+    expect(abandonOffer(paid, false)).not.toBeNull();
+    expect(abandonOffer(paid, true)).toBeNull();
+    expect(abandonOffer(fresh, false)).toBeNull();
   });
 });
