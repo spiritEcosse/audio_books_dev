@@ -6,6 +6,7 @@ import { findAsset, type MediaBusy, type MediaChange } from "./mediaCost";
 import type { RangeMode } from "./rangeRun";
 import { type Draft, arrowIndex } from "./sceneEdit";
 import { SceneEditor } from "./SceneEditor";
+import { SceneHistory } from "./SceneHistory";
 import { assetMark, cardProgress, withoutAudioTags } from "./sceneCards";
 import { AssetRow, CharacterRow, ReferenceRow } from "./SceneMedia";
 import { NarrationText } from "./sceneText";
@@ -24,6 +25,8 @@ interface Props {
   scenes: readonly Scene[];
   /** null while the "Сцены" switch is off: the card then shows only the text. */
   media: MediaInfo | null;
+  /** The "Сцены" switch; `media` may still be loading while it is on. */
+  withMedia: boolean;
   open: boolean;
   showTags: boolean;
   disabled: boolean;
@@ -44,6 +47,7 @@ interface Props {
   /** null drops the draft. */
   onDraft: (draft: Draft | null) => void;
   onSave: () => void;
+  onRestoreVersion: (versionId: number) => void;
   onInsert: () => void;
   onDelete: () => void;
   onMove: (to: number) => void;
@@ -218,6 +222,7 @@ export function SceneCard(props: Props) {
                 <SceneEditor
                   scene={scene}
                   draft={draft}
+                  withMedia={props.withMedia}
                   saveLocked={props.saveLocked}
                   focusNow={props.typeNow}
                   onFocused={props.onTyping}
@@ -248,6 +253,14 @@ export function SceneCard(props: Props) {
                   </div>
                 </>
               )}
+              <SceneHistory
+                storyId={props.storyId}
+                scene={scene}
+                open={open}
+                withMedia={props.withMedia}
+                restoreLocked={props.saveLocked}
+                onRestore={props.onRestoreVersion}
+              />
               {mediaProps && (
                 <div className="box">
                   <AssetRow {...mediaProps} kind="audio" />

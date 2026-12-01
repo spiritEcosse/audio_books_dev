@@ -29,7 +29,6 @@ Audio tags (the narration model eleven_v4 reads them as delivery instructions, n
 - Inside a scene add only pauses: [pause] and [long pause]. Ellipses (…) between phrases draw the speech out.
 - In the last scene you may add [whispers] before the final sentences.
 - Use no other tags: no emotions, no sounds, no character voices, nothing lively.
-- Tags live only in scene "text". Never put them in "image_prompt" or in "story_text" (the readable
-  story text stays tag-free).
+- Tags live only in scene "text". Never put them in "image_prompt".
 - When you edit or re-split scenes, keep the tags of every scene you do not need to change. Changing a tag
   changes the narration, so touch them only when the user asks for a different delivery.

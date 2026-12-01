@@ -2,6 +2,8 @@ import { describe, expect, test } from "vitest";
 import type { MediaInfo, Scene } from "./api";
 import {
   arrowIndex,
+  draftOutdated,
+  draftToSave,
   dropIndex,
   followScenes,
   orphanedDrafts,
@@ -127,6 +129,32 @@ describe("drafts", () => {
     store = followScenes(store, 5, list([8, "a"], [9, "b"]));
     expect(store.get(5)?.drafts.get(9)?.text).toBe("typed");
     expect(withDraft(store, 5, before, 9, null).has(5)).toBe(false);
+  });
+});
+
+describe("saving with the image prompt hidden", () => {
+  const scene: Scene = { id: 1, position: 0, text: "a", image_prompt: "p" };
+  const typed = { ...startDraft(scene), text: "typed" };
+  const rewritten = { ...scene, image_prompt: "newer" };
+
+  test("keeps the scene's current prompt when it was not typed in", () => {
+    expect(draftToSave(typed, rewritten, false)).toEqual({ text: "typed", image_prompt: "newer" });
+    expect(draftOutdated(typed, rewritten, false)).toBe(false);
+  });
+
+  test("saves what the shown field holds", () => {
+    expect(draftToSave(typed, rewritten, true)).toEqual({ text: "typed", image_prompt: "p" });
+    expect(draftOutdated(typed, rewritten, true)).toBe(true);
+  });
+
+  test("keeps a prompt typed in before the field was hidden", () => {
+    const both = { ...typed, imagePrompt: "mine" };
+    expect(draftToSave(both, rewritten, false)).toEqual({ text: "typed", image_prompt: "mine" });
+    expect(draftOutdated(both, rewritten, false)).toBe(true);
+  });
+
+  test("still warns about a rewritten text", () => {
+    expect(draftOutdated(typed, { ...scene, text: "b" }, false)).toBe(true);
   });
 });
 

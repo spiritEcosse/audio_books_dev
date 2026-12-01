@@ -108,6 +108,18 @@ struct ProgressEvent {
     percent: f64,
 }
 
+/// The story as it is now: its scene texts, or the source while it has no scenes.
+fn draft_text(story: &db::Story, scenes: &[db::Scene]) -> String {
+    if scenes.is_empty() {
+        return story.text.clone();
+    }
+    scenes
+        .iter()
+        .map(|scene| scene.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A title, description and tags written by Claude from the story; nothing is saved or uploaded.
 #[tauri::command]
 pub async fn draft_youtube(app: tauri::AppHandle, story_id: i64) -> Result<Draft, AppError> {
@@ -116,16 +128,7 @@ pub async fn draft_youtube(app: tauri::AppHandle, story_id: i64) -> Result<Draft
         let (model, story) = {
             let conn = state.conn()?;
             let story = db::get_story(&conn, story_id)?;
-            let scenes = db::list_scenes(&conn, story_id)?
-                .into_iter()
-                .map(|scene| scene.text)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = if story.text.trim().is_empty() {
-                scenes
-            } else {
-                story.text
-            };
+            let text = draft_text(&story, &db::list_scenes(&conn, story_id)?);
             if text.trim().is_empty() {
                 return Err(AppError::new("the story has no text yet"));
             }
@@ -244,4 +247,30 @@ pub async fn retry_youtube_captions(
     })
     .await
     .map_err(|e| AppError::new(format!("the subtitle upload stopped: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_draft_is_written_from_the_scenes_once_there_are_any() {
+        let story = db::Story {
+            id: 1,
+            title: "T".into(),
+            text: "source".into(),
+        };
+        let scene = |text: &str| db::Scene {
+            id: 1,
+            position: 0,
+            text: text.into(),
+            image_prompt: "p".into(),
+        };
+
+        assert_eq!(draft_text(&story, &[]), "source");
+        assert_eq!(
+            draft_text(&story, &[scene("one"), scene("two")]),
+            "one\ntwo"
+        );
+    }
 }

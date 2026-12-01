@@ -28,11 +28,6 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_messages_story ON messages(story_id, id);
-CREATE TABLE IF NOT EXISTS proposals (
-    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-    text       TEXT NOT NULL,
-    state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected'))
-);
 CREATE TABLE IF NOT EXISTS revisions (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -41,6 +36,20 @@ CREATE TABLE IF NOT EXISTS revisions (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_revisions_story ON revisions(story_id, id);
+-- Earlier text and prompt pairs of one scene. No foreign key to the scenes: their rows are rewritten on every change,
+-- and a removed scene that comes back with its id gets its history back. It does not always come back with it: only
+-- removed scenes with media are remembered (parked_scenes), so one without that Claude drops and later adds again
+-- gets a new id. A pair is saved only when a listed scene changes, so a removed scene that returns with different
+-- content adds no entry for what it had.
+CREATE TABLE IF NOT EXISTS scene_versions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    story_id     INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    scene_id     INTEGER NOT NULL,
+    text         TEXT NOT NULL,
+    image_prompt TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_scene_versions ON scene_versions(story_id, scene_id, id);
 CREATE TABLE IF NOT EXISTS pending_notes (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -66,8 +75,8 @@ CREATE TABLE IF NOT EXISTS story_media (
     image_model TEXT,
     voice_id    TEXT
 );
--- Keyed by scene position, not scene id: replace_scenes recreates every scene row with a new id, so whatever
--- changes the list moves these along with their scenes (scene_moves.rs). Positions below zero belong to removed scenes.
+-- Keyed by scene position, not scene id: whatever changes the list moves these along with their scenes
+-- (scene_moves.rs). Positions below zero belong to removed scenes.
 -- 'source' is the scene text / image prompt the asset was requested for (staleness check).
 CREATE TABLE IF NOT EXISTS scene_assets (
     story_id   INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -148,18 +157,11 @@ pub struct Scene {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct Proposal {
-    pub text: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct Message {
     pub id: i64,
     pub role: String,
     pub content: String,
     pub scenes_changed: bool,
-    pub proposal: Option<Proposal>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +170,17 @@ pub struct Revision {
     pub story_id: i64,
     pub kind: String,
     pub payload: String,
+    pub created_at: String,
+}
+
+/// The text and image prompt a scene had before a change.
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneVersion {
+    pub id: i64,
+    #[serde(skip)]
+    pub scene_id: i64,
+    pub text: String,
+    pub image_prompt: String,
     pub created_at: String,
 }
 
@@ -190,7 +203,21 @@ pub struct StorySettings {
     pub profile: String,
 }
 
+/// Bounds each history shown to the user: the scene list's and every scene's.
 const MAX_REVISIONS_LISTED: i64 = 100;
+
+/// `revisions.kind` of a snapshot of the scene list. Older builds also saved `story_text` ones, which stay unused.
+pub const REVISION_KIND_SCENES: &str = "scenes";
+
+/// `settings` key: what builds with the old chat protocol left for Claude has been dropped.
+const SINGLE_TEXT_UPGRADE_KEY: &str = "single_text_upgrade";
+
+/// How the notes of those builds about proposals and restored story texts begin.
+const OBSOLETE_NOTE_STARTS: [&str; 3] = [
+    "The user ACCEPTED your proposed story text",
+    "The user REJECTED your proposed story text",
+    "The user restored an earlier version of the story text",
+];
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct NewScene {
@@ -249,6 +276,26 @@ pub fn init(conn: &Connection) -> Result<(), AppError> {
     ensure_column(conn, "scene_assets", "file_voice_id", "TEXT")?;
     ensure_column(conn, "parked_scenes", "scene_id", "INTEGER")?;
     ensure_column(conn, "pending_notes", "kind", "TEXT")?;
+    drop_old_protocol_leftovers(conn)?;
+    Ok(())
+}
+
+/// Once per database: forgets the Claude sessions, as a resumed one keeps its old system prompt, which still asks for
+/// `story_text`, and the unsent notes about that flow.
+fn drop_old_protocol_leftovers(conn: &Connection) -> Result<(), AppError> {
+    if get_setting(conn, SINGLE_TEXT_UPGRADE_KEY)?.is_some() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM chat_sessions", [])?;
+    for start in OBSOLETE_NOTE_STARTS {
+        tx.execute(
+            "DELETE FROM pending_notes WHERE instr(text, ?1) = 1",
+            [start],
+        )?;
+    }
+    set_setting(&tx, SINGLE_TEXT_UPGRADE_KEY, "done")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -312,33 +359,29 @@ pub fn list_scenes(conn: &Connection, story_id: i64) -> Result<Vec<Scene>, AppEr
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Atomically replaces all scenes of a story; each scene's media moves with it.
+/// Atomically replaces all scenes of a story with a list that has no ids (Claude's). Each scene's media moves with
+/// it, and a scene that continues an old one keeps its id.
 pub fn replace_scenes(
     conn: &mut Connection,
     story_id: i64,
     scenes: &[NewScene],
 ) -> Result<(), AppError> {
-    let entries: Vec<SceneEntry> = scenes
-        .iter()
-        .map(|scene| SceneEntry {
-            id: None,
-            scene: scene.clone(),
-        })
-        .collect();
     let tx = conn.transaction()?;
-    scene_moves::follow(&tx, story_id, &entries)?;
+    let entries = scene_moves::follow_and_identify(&tx, story_id, scenes)?;
     write_scenes(&tx, story_id, &entries)?;
     tx.commit()?;
     Ok(())
 }
 
-/// Writes the scene rows in list order and returns their ids. The media is not touched: move it with `scene_moves`
-/// first, in the same transaction.
+/// Writes the scene rows in list order and returns their ids. A scene that keeps its id but changes its text or
+/// prompt has the previous pair saved to its history. The media is not touched: move it with `scene_moves` first,
+/// in the same transaction.
 pub fn write_scenes(
     conn: &Connection,
     story_id: i64,
     scenes: &[SceneEntry],
 ) -> Result<Vec<i64>, AppError> {
+    save_scene_versions(conn, story_id, scenes)?;
     conn.execute("DELETE FROM scenes WHERE story_id = ?1", [story_id])?;
     let mut ids = Vec::with_capacity(scenes.len());
     for (index, entry) in scenes.iter().enumerate() {
@@ -357,6 +400,69 @@ pub fn write_scenes(
     Ok(ids)
 }
 
+/// Call before the old rows are deleted.
+fn save_scene_versions(
+    conn: &Connection,
+    story_id: i64,
+    scenes: &[SceneEntry],
+) -> Result<(), AppError> {
+    for old in list_scenes(conn, story_id)? {
+        let changed = scenes.iter().any(|entry| {
+            entry.id == Some(old.id)
+                && (entry.scene.text != old.text || entry.scene.image_prompt != old.image_prompt)
+        });
+        if changed && !(old.text.is_empty() && old.image_prompt.is_empty()) {
+            conn.execute(
+                "INSERT INTO scene_versions (story_id, scene_id, text, image_prompt) VALUES (?1, ?2, ?3, ?4)",
+                params![story_id, old.id, old.text, old.image_prompt],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn scene_version_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SceneVersion> {
+    Ok(SceneVersion {
+        id: row.get(0)?,
+        scene_id: row.get(1)?,
+        text: row.get(2)?,
+        image_prompt: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+/// Newest first.
+pub fn list_scene_versions(
+    conn: &Connection,
+    story_id: i64,
+    scene_id: i64,
+) -> Result<Vec<SceneVersion>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, scene_id, text, image_prompt, created_at FROM scene_versions
+         WHERE story_id = ?1 AND scene_id = ?2 ORDER BY id DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![story_id, scene_id, MAX_REVISIONS_LISTED],
+        scene_version_from_row,
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// A version of one of this story's scenes.
+pub fn get_scene_version(
+    conn: &Connection,
+    story_id: i64,
+    id: i64,
+) -> Result<SceneVersion, AppError> {
+    conn.query_row(
+        "SELECT id, scene_id, text, image_prompt, created_at FROM scene_versions
+         WHERE story_id = ?1 AND id = ?2",
+        params![story_id, id],
+        scene_version_from_row,
+    )
+    .map_err(|_| AppError::new(format!("scene version {id} not found")))
+}
+
 pub fn add_message(
     conn: &Connection,
     story_id: i64,
@@ -373,73 +479,22 @@ pub fn add_message(
         role: role.to_string(),
         content: content.to_string(),
         scenes_changed,
-        proposal: None,
     })
 }
 
 pub fn list_messages(conn: &Connection, story_id: i64) -> Result<Vec<Message>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.role, m.content, m.scenes_changed, p.text, p.state
-         FROM messages m LEFT JOIN proposals p ON p.message_id = m.id
-         WHERE m.story_id = ?1 ORDER BY m.id",
+        "SELECT id, role, content, scenes_changed FROM messages WHERE story_id = ?1 ORDER BY id",
     )?;
     let rows = stmt.query_map([story_id], |row| {
-        let text: Option<String> = row.get(4)?;
-        let state: Option<String> = row.get(5)?;
         Ok(Message {
             id: row.get(0)?,
             role: row.get(1)?,
             content: row.get(2)?,
             scenes_changed: row.get(3)?,
-            proposal: text
-                .zip(state)
-                .map(|(text, state)| Proposal { text, state }),
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-pub fn add_proposal(conn: &Connection, message_id: i64, text: &str) -> Result<(), AppError> {
-    conn.execute(
-        "INSERT INTO proposals (message_id, text) VALUES (?1, ?2)",
-        params![message_id, text],
-    )?;
-    Ok(())
-}
-
-/// Returns the story a proposal belongs to together with the proposal itself.
-pub fn get_proposal(conn: &Connection, message_id: i64) -> Result<(i64, Proposal), AppError> {
-    conn.query_row(
-        "SELECT m.story_id, p.text, p.state FROM proposals p
-         JOIN messages m ON m.id = p.message_id WHERE p.message_id = ?1",
-        [message_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                Proposal {
-                    text: row.get(1)?,
-                    state: row.get(2)?,
-                },
-            ))
-        },
-    )
-    .map_err(|_| AppError::new(format!("proposal for message {message_id} not found")))
-}
-
-pub fn set_proposal_state(conn: &Connection, message_id: i64, state: &str) -> Result<(), AppError> {
-    conn.execute(
-        "UPDATE proposals SET state = ?2 WHERE message_id = ?1",
-        params![message_id, state],
-    )?;
-    Ok(())
-}
-
-pub fn update_story_text(conn: &Connection, story_id: i64, text: &str) -> Result<(), AppError> {
-    conn.execute(
-        "UPDATE stories SET text = ?2 WHERE id = ?1",
-        params![story_id, text],
-    )?;
-    Ok(())
 }
 
 pub fn add_revision(
@@ -465,13 +520,16 @@ fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
     })
 }
 
-/// Newest first.
+/// The scene list's revisions, newest first.
 pub fn list_revisions(conn: &Connection, story_id: i64) -> Result<Vec<Revision>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT id, story_id, kind, payload, created_at FROM revisions
-         WHERE story_id = ?1 ORDER BY id DESC LIMIT ?2",
+         WHERE story_id = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![story_id, MAX_REVISIONS_LISTED], revision_from_row)?;
+    let rows = stmt.query_map(
+        params![story_id, REVISION_KIND_SCENES, MAX_REVISIONS_LISTED],
+        revision_from_row,
+    )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -484,6 +542,8 @@ pub fn get_revision(conn: &Connection, id: i64) -> Result<Revision, AppError> {
     .map_err(|_| AppError::new(format!("revision {id} not found")))
 }
 
+/// A note of no particular kind. Only older builds wrote these; tests stand in for them.
+#[cfg(test)]
 pub fn add_note(conn: &Connection, story_id: i64, text: &str) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO pending_notes (story_id, text) VALUES (?1, ?2)",
@@ -796,6 +856,71 @@ mod tests {
             ..custom
         };
         assert!(set_story_settings(&conn, story.id, &bad_age).is_err());
+    }
+
+    #[test]
+    fn notes_about_the_old_story_text_flow_are_dropped_once_on_upgrade() {
+        let conn = memory_db();
+        let story = create_story(&conn, "A", "t").unwrap();
+        for note in [
+            "The user ACCEPTED your proposed story text; it is now the story's saved text.",
+            "The user REJECTED your proposed story text; the saved story text is unchanged.",
+            "The user restored an earlier version of the story text. The saved story text is now:\nx",
+            "The user restored an earlier version of the scenes. The current scenes are now:\n[]",
+        ] {
+            add_note(&conn, story.id, note).unwrap();
+        }
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            [SINGLE_TEXT_UPGRADE_KEY],
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+
+        let left = list_notes(&conn, story.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].text.contains("version of the scenes"));
+    }
+
+    #[test]
+    fn saved_sessions_are_dropped_once_on_upgrade() {
+        let conn = memory_db();
+        let story = create_story(&conn, "A", "t").unwrap();
+        set_session(&conn, story.id, "old").unwrap();
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            [SINGLE_TEXT_UPGRADE_KEY],
+        )
+        .unwrap();
+
+        init(&conn).unwrap();
+        assert_eq!(get_session(&conn, story.id).unwrap(), None);
+
+        set_session(&conn, story.id, "new").unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            get_session(&conn, story.id).unwrap().as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn story_text_revisions_of_older_builds_do_not_use_up_the_listed_ones() {
+        let conn = memory_db();
+        let story = create_story(&conn, "A", "t").unwrap();
+        let kept = add_revision(&conn, story.id, REVISION_KIND_SCENES, "[]").unwrap();
+        for _ in 0..MAX_REVISIONS_LISTED {
+            add_revision(&conn, story.id, "story_text", "old").unwrap();
+        }
+
+        let listed: Vec<i64> = list_revisions(&conn, story.id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+
+        assert_eq!(listed, [kept]);
     }
 
     #[test]
