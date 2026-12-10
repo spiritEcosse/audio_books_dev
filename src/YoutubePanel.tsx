@@ -1,4 +1,3 @@
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -9,6 +8,7 @@ import {
   type YoutubeProgress,
 } from "./api";
 import { ChannelBadge } from "./ChannelBadge";
+import { videoSrc } from "./videoSrc";
 import { YoutubeFields } from "./YoutubeFields";
 import { blockers, percentLabel, selectedChannel } from "./youtubeForm";
 import { YoutubeUploads } from "./YoutubeUploads";
@@ -163,7 +163,7 @@ export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, 
       <div className="column">
         <section className="panel" aria-label="Что загружается">
           {info.video ? (
-            <video className="screen" controls preload="metadata" src={convertFileSrc(info.video)} />
+            <video key={videoSrc(info.video)} className="screen" controls preload="metadata" src={videoSrc(info.video)} />
           ) : (
             <div className="screen empty">Видео 4K ещё не собрано</div>
           )}

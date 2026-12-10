@@ -98,9 +98,13 @@ export interface DeletedScene {
 
 export type AssetKind = "image" | "audio";
 
+/** "draft" is a quick 640x360 preview; "final" is the 4K video that goes to YouTube. */
+export type ExportQuality = "draft" | "final";
+
 /** Sent as the `export-progress` event while a video export runs. */
 export interface ExportProgress {
   story_id: number;
+  quality: ExportQuality;
   percent: number;
   stage: "clip" | "join";
   scene: number;
@@ -170,7 +174,11 @@ export interface MediaInfo {
   references: SceneReference[];
   characters: Character[];
   character_off: SceneCharacterOff[];
+  /** The 4K video. */
   video: string | null;
+  draft: string | null;
+  /** The draft was built after the 4K video, or there is no 4K video. */
+  draft_newer: boolean;
 }
 
 export interface ModelOption {
@@ -319,8 +327,8 @@ export const api = {
   upscaleImages: (storyId: number, position?: number) =>
     invoke<MediaInfo>("upscale_images", { storyId, position: position ?? null }),
   /** Joins all scenes (zoom/pan clip + narration, fades) into one video. Long: minutes to tens of minutes. */
-  exportVideo: (storyId: number) =>
-    invoke<MediaInfo>("export_video", { storyId }),
+  exportVideo: (storyId: number, quality: ExportQuality) =>
+    invoke<MediaInfo>("export_video", { storyId, quality }),
   cancelExport: () => invoke<void>("cancel_export"),
   setSceneReference: (storyId: number, position: number, fileName: string, bytes: number[]) =>
     invoke<MediaInfo>("set_scene_reference", { storyId, position, fileName, bytes }),

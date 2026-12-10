@@ -56,7 +56,8 @@ fn upscayl_args(input: &Path, output: &Path, scale: u32, models: &Path) -> Vec<O
     ]
 }
 
-fn fit_filter(width: u32, height: u32) -> String {
+/// Cover-scale and centre crop to exactly `width`x`height`.
+pub fn fit_filter(width: u32, height: u32) -> String {
     format!(
         "scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}"
     )

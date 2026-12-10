@@ -8,6 +8,8 @@ export function formatCredits(credits: number): string {
 export interface MediaBusy {
   readonly key: string;
   readonly label: string;
+  /** `Date.now()` at the start, for operations that estimate the time left. */
+  readonly startedAt?: number;
 }
 
 /** Operations that touch many rows (range runs, the panel, anything without its own row) lock the whole media UI. */

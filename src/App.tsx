@@ -16,6 +16,7 @@ import { detailToShow, type PendingMessage, unsavedText, withStoryEntry } from "
 import { StorySettingsPanel } from "./StorySettingsPanel";
 import { overTarget, storyChip } from "./storyChip";
 import { VideoPanel } from "./VideoPanel";
+import { videoSrc } from "./videoSrc";
 import { YoutubePanel } from "./YoutubePanel";
 import { YoutubeSettings } from "./YoutubeSettings";
 import { type MediaBusy, type MediaChange } from "./mediaCost";
@@ -493,7 +494,7 @@ export default function App() {
                 <YoutubePanel
                   key={detail.story.id}
                   storyId={detail.story.id}
-                  videosKey={storyMedia.video ?? ""}
+                  videosKey={storyMedia.video ? videoSrc(storyMedia.video) : ""}
                   channelsKey={channelsKey}
                   onOpenSettings={openSettings}
                   onProgress={setUploadLabel}
