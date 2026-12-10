@@ -13,6 +13,7 @@ mod media_queue;
 mod profiles;
 mod scene_changes;
 mod scene_moves;
+mod slot;
 mod stats;
 mod subtitles;
 mod upscale;
@@ -20,21 +21,22 @@ mod video;
 mod youtube;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use tauri::{Emitter, Manager, State};
 
 use db::{Message, Scene, Story, StorySettings};
 use error::AppError;
+use slot::Slot;
 use stats::StoryStats;
 
 struct AppState {
     db: Mutex<Connection>,
     workspace: PathBuf,
-    /// Set by `cancel_export`; the running export stops when it sees it.
-    export_cancel: Arc<AtomicBool>,
+    /// The one video export, draft or final, that may run; `cancel_export` stops it.
+    export: Slot,
 }
 
 impl AppState {
@@ -336,10 +338,15 @@ struct MediaInfo {
     character_off: Vec<characters::SceneCharacterOff>,
     /// The exported video in the story's media folder, once there is one.
     video: Option<String>,
+    /// The finished low-resolution draft, once there is one.
+    draft: Option<String>,
+    /// The draft was built after the final video, or there is no final video.
+    draft_newer: bool,
 }
 
 fn load_media(state: &AppState, conn: &Connection, story_id: i64) -> Result<MediaInfo, AppError> {
     db::get_story(conn, story_id)?;
+    let media_dir = media::story_media_dir(&state.workspace, story_id);
     Ok(MediaInfo {
         story_id,
         image_model: media::image_model(conn, story_id)?,
@@ -348,14 +355,14 @@ fn load_media(state: &AppState, conn: &Connection, story_id: i64) -> Result<Medi
         voices: &media::VOICES,
         speech_credits_per_char: media::SPEECH_CREDITS_PER_CHAR,
         prices_measured_on: media::PRICES_MEASURED_ON,
-        media_dir: media::story_media_dir(&state.workspace, story_id)
-            .display()
-            .to_string(),
+        media_dir: media_dir.display().to_string(),
         assets: media::list_assets(conn, story_id)?,
         references: media::list_references(conn, story_id)?,
         characters: characters::list(conn, story_id)?,
         character_off: characters::list_off(conn, story_id)?,
-        video: video::existing_video(&media::story_media_dir(&state.workspace, story_id)),
+        video: video::existing_video(&media_dir),
+        draft: video::existing_draft(&media_dir),
+        draft_newer: video::draft_is_newer(&media_dir),
     })
 }
 
@@ -825,39 +832,70 @@ async fn upscale_images(
     load_media(&state, &conn, story_id)
 }
 
-/// Scenes that have both a finished image and finished narration, in order; the error names what is missing.
-fn export_sources(conn: &Connection, story_id: i64) -> Result<Vec<video::SceneSource>, AppError> {
+/// What a video of the given quality is made of, in order. Both qualities need a finished image and narration in
+/// every scene; the final one also needs them up to date and the image enlarged to 4K. The error names what each
+/// scene lacks, counting scenes from 1.
+fn export_sources(
+    conn: &Connection,
+    story_id: i64,
+    quality: video::Quality,
+) -> Result<Vec<video::SceneSource>, AppError> {
     let assets = media::list_assets(conn, story_id)?;
-    let ready_file = |position: i64, kind: &str| {
+    let ready = |position: i64, kind: &str| {
         assets
             .iter()
             .find(|a| a.position == position && a.kind == kind && a.status == media::STATUS_READY)
-            .and_then(|a| a.file_path.as_ref())
-            .map(PathBuf::from)
     };
+    let is_final = quality == video::Quality::Final;
     let mut voiced = media::voiced_texts(conn, story_id)?;
     let mut sources = Vec::new();
-    let mut missing = Vec::new();
+    let mut problems = Vec::new();
     for scene in db::list_scenes(conn, story_id)? {
-        match (
-            ready_file(scene.position, media::KIND_IMAGE),
-            ready_file(scene.position, media::KIND_AUDIO),
-        ) {
-            (Some(image), Some(audio)) => sources.push(video::SceneSource {
+        let image = ready(scene.position, media::KIND_IMAGE);
+        let audio = ready(scene.position, media::KIND_AUDIO);
+        let mut lacks = Vec::new();
+        match image {
+            Some(image) if image.file_path.is_some() => {
+                if is_final && image.stale {
+                    lacks.push("the image is outdated");
+                }
+                if is_final && image.upscaled.is_none() {
+                    lacks.push("no 4K copy of the image");
+                }
+            }
+            _ => lacks.push("no finished image"),
+        }
+        match audio {
+            Some(audio) if audio.file_path.is_some() => {
+                if is_final && audio.stale {
+                    lacks.push("the narration is outdated");
+                }
+            }
+            _ => lacks.push("no finished narration"),
+        }
+        let file = |asset: Option<&media::SceneAsset>| {
+            asset.and_then(|a| a.file_path.as_ref()).map(PathBuf::from)
+        };
+        match (file(image), file(audio)) {
+            (Some(image), Some(audio)) if lacks.is_empty() => sources.push(video::SceneSource {
                 position: scene.position,
                 image,
                 audio,
                 narration: voiced.remove(&scene.position),
             }),
-            _ => missing.push(scene.position.to_string()),
+            _ => problems.push(format!(
+                "scene {}: {}",
+                scene.position + 1,
+                lacks.join(", ")
+            )),
         }
     }
-    if missing.is_empty() {
+    if problems.is_empty() {
         Ok(sources)
     } else {
         Err(AppError::new(format!(
-            "scenes without a finished image or narration: {}",
-            missing.join(", ")
+            "the video cannot be made yet. {}",
+            problems.join("; ")
         )))
     }
 }
@@ -867,33 +905,41 @@ const EXPORT_PROGRESS_EVENT: &str = "export-progress";
 #[derive(Clone, serde::Serialize)]
 struct ExportProgressEvent {
     story_id: i64,
+    quality: video::Quality,
     #[serde(flatten)]
     progress: video::Progress,
 }
 
-/// Joins every scene (zoom/pan clip + narration, 1 s fades) into `video-4k.mp4`. Long: minutes to
-/// tens of minutes; clips of unchanged scenes are reused.
+/// Joins every scene (zoom/pan clip + narration, 1 s fades) into `video-4k.mp4`, or into the 640x360
+/// `video-draft.mp4`. The final one is long: minutes to tens of minutes; clips of unchanged scenes are reused.
+/// Only one export runs at a time.
 #[tauri::command]
 async fn export_video(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     story_id: i64,
+    quality: video::Quality,
 ) -> Result<MediaInfo, AppError> {
+    let (taken, cancel) = state.export.take("another video is being built")?;
     let sources = {
         let conn = state.conn()?;
-        export_sources(&conn, story_id)?
+        export_sources(&conn, story_id, quality)?
     };
     let media_dir = media::story_media_dir(&state.workspace, story_id);
-    state.export_cancel.store(false, Ordering::SeqCst);
-    let cancel = Arc::clone(&state.export_cancel);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
+        // Held by the render itself, so the slot stays taken for as long as ffmpeg works.
+        let _taken = taken;
         let mut report = |progress| {
             let _ = app.emit(
                 EXPORT_PROGRESS_EVENT,
-                ExportProgressEvent { story_id, progress },
+                ExportProgressEvent {
+                    story_id,
+                    quality,
+                    progress,
+                },
             );
         };
-        video::export(&sources, &media_dir, &cancel, &mut report)
+        video::export(&sources, &media_dir, quality, &cancel, &mut report)
     })
     .await
     .map_err(|e| AppError::new(format!("export stopped: {e}")))?;
@@ -910,7 +956,7 @@ async fn export_video(
 /// Stops the running video export (if any) within about a second.
 #[tauri::command]
 fn cancel_export(state: State<'_, AppState>) {
-    state.export_cancel.store(true, Ordering::SeqCst);
+    state.export.cancel.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -1129,7 +1175,7 @@ pub fn run() {
             app.manage(AppState {
                 db: Mutex::new(conn),
                 workspace: data_dir,
-                export_cancel: Arc::new(AtomicBool::new(false)),
+                export: Slot::default(),
             });
             app.manage(youtube::commands::YoutubeState::default());
             Ok(())
@@ -1218,7 +1264,7 @@ mod tests {
 
         actions::move_scene(&mut conn, story, first, 1).unwrap();
 
-        let sources: Vec<_> = export_sources(&conn, story)
+        let sources: Vec<_> = export_sources(&conn, story, video::Quality::Draft)
             .unwrap()
             .into_iter()
             .map(|s| (s.position, s.image, s.audio, s.narration.unwrap()))
@@ -1232,5 +1278,70 @@ mod tests {
             )
         };
         assert_eq!(sources, [expected(0, "two"), expected(1, "one")]);
+    }
+
+    #[test]
+    fn the_final_video_needs_current_4k_pictures_and_narration_and_a_draft_does_not() {
+        let dir = std::env::temp_dir().join(format!("audiobooks-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let story = db::create_story(&conn, "t", "body").unwrap().id;
+        let scenes = ["one", "two"].map(|name| db::NewScene {
+            text: name.into(),
+            image_prompt: name.into(),
+        });
+        db::replace_scenes(&mut conn, story, &scenes).unwrap();
+        let error = |conn: &Connection, quality| {
+            export_sources(conn, story, quality)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error(&conn, video::Quality::Draft),
+            "the video cannot be made yet. scene 1: no finished image, no finished narration; \
+             scene 2: no finished image, no finished narration"
+        );
+
+        for position in 0..2 {
+            for kind in media::KINDS {
+                media::request_asset(&conn, story, position, kind).unwrap();
+            }
+        }
+        conn.execute(
+            "UPDATE scene_assets SET status = 'ready', file_path = ?1 || '/' || source || '-' || kind || '.png'",
+            [dir.display().to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            error(&conn, video::Quality::Final),
+            "the video cannot be made yet. scene 1: no 4K copy of the image; \
+             scene 2: no 4K copy of the image"
+        );
+
+        for name in ["one", "two"] {
+            let image = dir.join(format!("{name}-image.png"));
+            std::fs::write(upscale::upscaled_path(&image), b"x").unwrap();
+        }
+        let sources = export_sources(&conn, story, video::Quality::Final).unwrap();
+        assert_eq!(sources.len(), 2);
+
+        conn.execute(
+            "UPDATE scene_assets SET source = 'older' WHERE position = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            error(&conn, video::Quality::Final),
+            "the video cannot be made yet. scene 2: the image is outdated, the narration is outdated"
+        );
+        assert_eq!(
+            export_sources(&conn, story, video::Quality::Draft)
+                .unwrap()
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

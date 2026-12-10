@@ -1,6 +1,5 @@
 //! Tauri commands for a story's upload.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,35 +12,10 @@ use super::form::Form;
 use super::job::{self, View};
 use super::upload;
 use crate::error::AppError;
+use crate::slot::Slot;
 use crate::{AppState, claude, db, media, selected_model, video};
 
 const PROGRESS_EVENT: &str = "youtube-progress";
-
-/// Work that runs one at a time and can be cancelled.
-#[derive(Default)]
-pub(super) struct Slot {
-    running: Arc<AtomicBool>,
-    pub(super) cancel: Arc<AtomicBool>,
-}
-
-/// Frees the slot when dropped.
-pub(super) struct Taken(Arc<AtomicBool>);
-
-impl Drop for Taken {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-impl Slot {
-    pub(super) fn take(&self, busy: &str) -> Result<(Taken, Arc<AtomicBool>), AppError> {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Err(AppError::new(busy));
-        }
-        self.cancel.store(false, Ordering::SeqCst);
-        Ok((Taken(Arc::clone(&self.running)), Arc::clone(&self.cancel)))
-    }
-}
 
 #[derive(Default)]
 pub struct YoutubeState {
@@ -86,7 +60,7 @@ pub fn get_youtube(
         })
         .collect();
     Ok(YoutubeInfo {
-        uploading: youtube.upload.running.load(Ordering::SeqCst),
+        uploading: youtube.upload.is_taken(),
         form,
         video: video::existing_video(&media::story_media_dir(&state.workspace, story_id)),
         uploads,

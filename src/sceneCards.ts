@@ -1,4 +1,4 @@
-import type { AssetKind, MediaInfo, Scene, SceneAsset } from "./api";
+import type { AssetKind, ExportQuality, MediaInfo, Scene, SceneAsset } from "./api";
 import { findAsset, type MediaBusy } from "./mediaCost";
 
 export const withoutAudioTags = (text: string) => text.replace(/\s*\[[^\]]*\]\s*/g, " ").trim();
@@ -109,34 +109,34 @@ export function cardProgress(media: MediaInfo, position: number, busy: readonly 
   return { percent, tone, running };
 }
 
+/** What stands between a scene and each of the two videos. The video cannot be made while its list has entries. */
 export interface SceneReadiness {
-  /** Empty when nothing stands in the way and nothing is worth a warning. */
-  readonly problems: readonly string[];
-  /** The video cannot be made while a scene is blocked. */
-  readonly blocked: boolean;
+  /** A picture of any size and narration; outdated ones will do. */
+  readonly draft: readonly string[];
+  /** Everything the draft needs, up to date, and the picture in 4K. */
+  readonly final: readonly string[];
 }
 
-/** What the 4K video needs from a scene. Outdated files and small images only warn: the export accepts them. */
 export function sceneReadiness(media: MediaInfo, position: number): SceneReadiness {
   const image = findAsset(media, position, "image");
   const audio = findAsset(media, position, "audio");
-  const missing = [
+  const draft = [
     image?.status === "ready" ? null : "нет картинки",
     audio?.status === "ready" ? null : "нет озвучки",
   ].filter((problem) => problem !== null);
-  const warnings = [
-    image?.status === "ready" && image.stale ? "картинка устарела" : null,
+  const final = [
     audio?.status === "ready" && audio.stale ? "озвучка устарела" : null,
+    image?.status === "ready" && image.stale ? "картинка устарела" : null,
     image?.status === "ready" && image.upscaled === null ? "картинка не в 4K" : null,
   ].filter((problem) => problem !== null);
-  return { problems: [...missing, ...warnings], blocked: missing.length > 0 };
+  return { draft, final: [...draft, ...final] };
 }
 
 /** "нет картинки — 2, 3; озвучка устарела — 4" with scene numbers counted from one. */
-export function groupProblems(media: MediaInfo, scenes: readonly Scene[]): string {
+export function groupProblems(media: MediaInfo, scenes: readonly Scene[], quality: ExportQuality): string {
   const groups = new Map<string, number[]>();
   for (const scene of scenes) {
-    for (const problem of sceneReadiness(media, scene.position).problems) {
+    for (const problem of sceneReadiness(media, scene.position)[quality]) {
       groups.set(problem, [...(groups.get(problem) ?? []), scene.position + 1]);
     }
   }
