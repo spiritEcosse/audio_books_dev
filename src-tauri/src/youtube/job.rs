@@ -6,6 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +33,10 @@ pub struct Record {
     subtitles: Option<String>,
     pub captions_done: bool,
     pub captions_error: Option<String>,
+    /// The thumbnail as it was when this video was uploaded, in base64.
+    thumbnail: Option<String>,
+    pub thumbnail_done: bool,
+    pub thumbnail_error: Option<String>,
 }
 
 /// What the UI shows about the last upload.
@@ -44,6 +50,9 @@ pub struct View {
     /// "none", "uploaded" or "pending" (which a retry sends).
     pub subtitles: &'static str,
     pub captions_error: Option<String>,
+    /// "none", "uploaded" or "pending" (which a retry sends).
+    pub thumbnail: &'static str,
+    pub thumbnail_error: Option<String>,
     /// An unfinished upload that the next attempt continues.
     pub unfinished: bool,
     /// The channel has a video of this story already, so another upload needs a confirmation.
@@ -56,17 +65,20 @@ impl Record {
     }
 
     pub fn view(&self) -> View {
+        let part = |saved: &Option<String>, done: bool| match saved {
+            None => "none",
+            Some(_) if done => "uploaded",
+            Some(_) => "pending",
+        };
         View {
             resolution: self.resolution.clone(),
             video_id: self.video_id.clone(),
             privacy: self.privacy.clone(),
             publish_at: self.publish_at.clone(),
-            subtitles: match &self.subtitles {
-                None => "none",
-                Some(_) if self.captions_done => "uploaded",
-                Some(_) => "pending",
-            },
+            subtitles: part(&self.subtitles, self.captions_done),
             captions_error: self.captions_error.clone(),
+            thumbnail: part(&self.thumbnail, self.thumbnail_done),
+            thumbnail_error: self.thumbnail_error.clone(),
             // A session of an older 1080p file cannot continue: the upload now sends the 4K video.
             unfinished: self.video_id.is_none()
                 && self.session_url.is_some()
@@ -200,6 +212,8 @@ pub struct Request<'a> {
     pub video: &'a Path,
     pub metadata: Value,
     pub subtitles: Option<String>,
+    /// A JPEG.
+    pub thumbnail: Option<Vec<u8>>,
     /// The user confirmed uploading a story that is already on YouTube.
     pub again: bool,
 }
@@ -217,7 +231,23 @@ fn send_captions(api: &Api, record: Record) -> Record {
     }
 }
 
-/// Uploads the video, then the subtitles. `save` is called whenever there is something worth keeping.
+/// Sends the thumbnail of `record`. Like the subtitles, a failure is recorded and the video stays.
+fn send_thumbnail(api: &Api, record: Record) -> Record {
+    let (Some(video_id), Some(encoded)) = (&record.video_id, &record.thumbnail) else {
+        return record;
+    };
+    let outcome = STANDARD
+        .decode(encoded)
+        .map_err(|e| AppError::new(format!("the saved thumbnail is unreadable: {e}")))
+        .and_then(|jpeg| upload::thumbnail(api, video_id, &jpeg));
+    Record {
+        thumbnail_done: outcome.is_ok(),
+        thumbnail_error: outcome.err().map(|error| error.to_string()),
+        ..record
+    }
+}
+
+/// Uploads the video, then the subtitles and the thumbnail. `save` is called whenever there is something worth keeping.
 pub fn run(
     api: &Api,
     request: Request,
@@ -238,6 +268,7 @@ pub fn run(
             .filter(|_| previous.video_id.is_none() && previous.stamp == stamp),
         earlier_video_id: previous.video_id.or(previous.earlier_video_id),
         subtitles: request.subtitles,
+        thumbnail: request.thumbnail.map(|jpeg| STANDARD.encode(jpeg)),
         stamp,
         ..Record::default()
     };
@@ -262,7 +293,9 @@ pub fn run(
                     ..record
                 };
                 save(&uploaded)?;
-                let done = send_captions(api, uploaded);
+                let captioned = send_captions(api, uploaded);
+                save(&captioned)?;
+                let done = send_thumbnail(api, captioned);
                 save(&done)?;
                 return Ok(done);
             }
@@ -280,6 +313,16 @@ pub fn retry_captions(api: &Api, record: Record) -> Result<Record, AppError> {
         ));
     }
     Ok(send_captions(api, record))
+}
+
+/// Retries the thumbnail of an uploaded video without touching the video.
+pub fn retry_thumbnail(api: &Api, record: Record) -> Result<Record, AppError> {
+    if record.video_id.is_none() || record.thumbnail.is_none() || record.thumbnail_done {
+        return Err(AppError::new(
+            "there is no thumbnail waiting to be uploaded",
+        ));
+    }
+    Ok(send_thumbnail(api, record))
 }
 
 #[cfg(test)]
@@ -322,6 +365,7 @@ mod tests {
             video: file,
             metadata: json!({"snippet": {"title": "T"}}),
             subtitles: Some("srt".into()),
+            thumbnail: None,
             again,
         };
         let flag = AtomicBool::new(false);
@@ -377,6 +421,62 @@ mod tests {
         assert_eq!(server.requests().len(), 1);
         assert!(retry_captions(&api(&server), retried).is_err());
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_failed_thumbnail_keeps_the_video_and_is_retried_alone_with_the_uploaded_copy() {
+        let file = video("thumbnail");
+        let server = Server::start(&[
+            ("200 OK", SESSION, ""),
+            ("308 Resume Incomplete", "", ""),
+            ("200 OK", "", VIDEO),
+            (
+                "403 Forbidden",
+                "",
+                r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#,
+            ),
+        ]);
+        let request = Request {
+            video: &file,
+            metadata: json!({"snippet": {"title": "T"}}),
+            subtitles: None,
+            thumbnail: Some(b"jpeg bytes".to_vec()),
+            again: false,
+        };
+        let mut saved = None;
+        let record = run(
+            &api(&server),
+            request,
+            None,
+            &AtomicBool::new(false),
+            &mut |record| {
+                saved = Some(record.clone());
+                Ok(())
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(saved.as_ref(), Some(&record));
+        let view = record.view();
+        assert_eq!(view.video_id.as_deref(), Some("vid"));
+        assert_eq!(view.thumbnail, "pending");
+        assert!(view.thumbnail_error.unwrap().contains("youtube.com/verify"));
+
+        let server = Server::start(&[("200 OK", "", "{}")]);
+        let retried = retry_thumbnail(&api(&server), record).unwrap();
+        assert_eq!(server.requests()[0].body, b"jpeg bytes");
+        assert_eq!(retried.view().thumbnail, "uploaded");
+        assert_eq!(retried.view().thumbnail_error, None);
+        assert!(retry_thumbnail(&api(&server), retried).is_err());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_record_of_an_older_build_has_no_thumbnail() {
+        let record = decode(r#"{"video_id":"vid"}"#).unwrap();
+
+        assert_eq!(record.view().thumbnail, "none");
+        assert!(retry_thumbnail(&api(&Server::start(&[])), record).is_err());
     }
 
     #[test]

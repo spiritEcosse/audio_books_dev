@@ -4,6 +4,7 @@ import {
   addTags,
   blockers,
   fromLocalInput,
+  needsVerification,
   selectedChannel,
   toLocalInput,
   visibilityText,
@@ -97,5 +98,13 @@ describe("visibilityText", () => {
     expect(visibilityText("public", null)).toBe("опубликовано, видно всем");
     expect(visibilityText("private", "2026-12-01T10:00:00Z")).toMatch(/^запланировано на /);
     expect(visibilityText(null, null)).toBe("YouTube не сообщил доступ");
+  });
+});
+
+describe("needsVerification", () => {
+  it("recognises the backend's refusal for an unverified channel only", () => {
+    expect(needsVerification("YouTube не принял обложку. Подтвердите канал и повторите.")).toBe(true);
+    expect(needsVerification("quota exceeded")).toBe(false);
+    expect(needsVerification(null)).toBe(false);
   });
 });

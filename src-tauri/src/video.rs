@@ -5,6 +5,9 @@
 //! Timing: a scene's slot is LEAD + narration + TAIL seconds; its clip is TRANSITION longer so it overlaps the
 //! next clip during the fade. The result is `video-4k.mp4` in the story's media folder, with
 //! English subtitles beside it in an `.srt` file of the same name (see `subtitles`).
+//!
+//! A draft (`video-draft.mp4`) is the same video at 640x360, rendered fast from the scene images as they are and
+//! without subtitles, to check order, narration and transitions before the final export.
 
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::claude;
 use crate::error::AppError;
@@ -44,11 +47,66 @@ const CRF: &str = "18";
 /// 1.6x faster than medium); crf 16 keeps the loss within noise.
 const CLIP_PRESET: &str = "veryfast";
 const CLIP_CRF: &str = "16";
+/// A draft is only watched to check the story, so speed matters and quality does not.
+const DRAFT_SIZE: (u32, u32) = (640, 360);
+const DRAFT_LABEL: &str = "draft";
+const DRAFT_PRESET: &str = "ultrafast";
+const DRAFT_CLIP_CRF: &str = "23";
+const DRAFT_CRF: &str = "28";
 const AUDIO_BITRATE: &str = "192k";
 const CLIP_DIR: &str = "export";
 /// The final join renders far faster per frame than a smooth zoom clip, so it counts for less of the bar.
 const ASSEMBLY_WEIGHT: f64 = 0.4;
 const ERROR_TAIL_CHARS: usize = 400;
+
+/// Which video an export makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Draft,
+    Final,
+}
+
+impl Quality {
+    fn size(self) -> (u32, u32) {
+        match self {
+            Self::Draft => DRAFT_SIZE,
+            Self::Final => upscale::SIZE,
+        }
+    }
+
+    /// Names the video file and tells the cached clips apart.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Draft => DRAFT_LABEL,
+            Self::Final => upscale::LABEL,
+        }
+    }
+
+    /// Preset and CRF of the scene clips.
+    fn clip_encoder(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Draft => (DRAFT_PRESET, DRAFT_CLIP_CRF),
+            Self::Final => (CLIP_PRESET, CLIP_CRF),
+        }
+    }
+
+    /// Preset and CRF of the final join.
+    fn join_encoder(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Draft => (DRAFT_PRESET, DRAFT_CRF),
+            Self::Final => ("medium", CRF),
+        }
+    }
+
+    /// The picture a scene is rendered from.
+    fn source_image(self, original: &Path) -> PathBuf {
+        match self {
+            Self::Draft => original.to_path_buf(),
+            Self::Final => best_image(original),
+        }
+    }
+}
 
 /// How far an export is, sent to the UI while it runs.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -126,10 +184,11 @@ fn frame_count(secs: f64) -> u32 {
 
 /// The sub-pixel smooth zoom/pan: `perspective` cuts a window with fractional coordinates (unlike zoompan, which
 /// rounds to whole pixels and jitters). The image is decoded once and looped by the filter.
-pub fn motion_filter(motion: Motion, frames: u32) -> String {
+pub fn motion_filter(motion: Motion, frames: u32, quality: Quality) -> String {
     // The motion is cut from a frame as big as the output.
-    let (out_w, out_h) = upscale::SIZE;
-    let (work_w, work_h) = upscale::SIZE;
+    let (out_w, out_h) = quality.size();
+    // Cover-scaled and cropped like the 4K copy, so an original that is not 16:9 frames the same in a draft.
+    let fit = upscale::fit_filter(out_w, out_h);
     let last = frames.saturating_sub(1).max(1);
     let p = format!("(on/{last})");
     let eased = format!("({p}*{p}*(3-2*{p}))");
@@ -146,13 +205,20 @@ pub fn motion_filter(motion: Motion, frames: u32) -> String {
     };
     let y = format!("((H-{h})/2)");
     format!(
-        "scale={work_w}:{work_h}:flags=lanczos,loop=loop=-1:size=1:start=0,fps={FPS},\
+        "{fit},loop=loop=-1:size=1:start=0,fps={FPS},\
          perspective=x0='{x}':y0='{y}':x1='{x}+{w}':y1='{y}':x2='{x}':y2='{y}+{h}':x3='{x}+{w}':y3='{y}+{h}':\
          eval=frame:interpolation=linear,scale={out_w}:{out_h}:flags=lanczos,format=yuv420p"
     )
 }
 
-fn clip_args(image: &Path, motion: Motion, secs: f64, output: &Path) -> Vec<OsString> {
+fn clip_args(
+    image: &Path,
+    motion: Motion,
+    secs: f64,
+    quality: Quality,
+    output: &Path,
+) -> Vec<OsString> {
+    let (preset, crf) = quality.clip_encoder();
     vec![
         "-y".into(),
         "-v".into(),
@@ -164,13 +230,13 @@ fn clip_args(image: &Path, motion: Motion, secs: f64, output: &Path) -> Vec<OsSt
         "-r".into(),
         FPS.to_string().into(),
         "-vf".into(),
-        motion_filter(motion, frame_count(secs)).into(),
+        motion_filter(motion, frame_count(secs), quality).into(),
         "-c:v".into(),
         "libx264".into(),
         "-preset".into(),
-        CLIP_PRESET.into(),
+        preset.into(),
         "-crf".into(),
-        CLIP_CRF.into(),
+        crf.into(),
         "-pix_fmt".into(),
         "yuv420p".into(),
         output.into(),
@@ -184,8 +250,10 @@ pub fn assemble_args(
     audios: &[PathBuf],
     loudness: &[Option<Measurement>],
     plan: &Plan,
+    quality: Quality,
     output: &Path,
 ) -> Vec<OsString> {
+    let (preset, crf) = quality.join_encoder();
     let count = clips.len();
     let mut args: Vec<OsString> = vec!["-y".into(), "-v".into(), "error".into()];
     for input in clips.iter().chain(audios) {
@@ -236,9 +304,9 @@ pub fn assemble_args(
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        preset,
         "-crf",
-        CRF,
+        crf,
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -272,6 +340,10 @@ pub struct SceneSource {
 
 pub fn video_path(media_dir: &Path) -> PathBuf {
     media_dir.join(format!("video-{}.mp4", upscale::LABEL))
+}
+
+pub fn draft_path(media_dir: &Path) -> PathBuf {
+    media_dir.join(format!("video-{DRAFT_LABEL}.mp4"))
 }
 
 pub fn subtitles_path(video: &Path) -> PathBuf {
@@ -312,30 +384,61 @@ fn write_subtitles(
 
 /// The finished video of a story, if it has been exported.
 pub fn existing_video(media_dir: &Path) -> Option<String> {
-    let path = video_path(media_dir);
+    existing_file(video_path(media_dir))
+}
+
+/// The finished draft of a story, if one has been made.
+pub fn existing_draft(media_dir: &Path) -> Option<String> {
+    existing_file(draft_path(media_dir))
+}
+
+fn existing_file(path: PathBuf) -> Option<String> {
     path.is_file().then(|| path.display().to_string())
 }
 
-fn clip_cache_path(dir: &Path, scene: &SceneSource, motion: Motion, secs: f64) -> PathBuf {
+/// True when there is a draft and it was built after the final video, or there is no final video.
+pub fn draft_is_newer(media_dir: &Path) -> bool {
+    let built = |path: PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|meta| meta.modified().ok())
+    };
+    // `None` (no final video) sorts before any time.
+    built(draft_path(media_dir)).is_some_and(|draft| Some(draft) > built(video_path(media_dir)))
+}
+
+fn clip_cache_path(
+    dir: &Path,
+    scene: &SceneSource,
+    motion: Motion,
+    secs: f64,
+    quality: Quality,
+) -> PathBuf {
     // The picture actually rendered: a clip made before the 4K copy existed must not be reused.
-    let image = best_image(&scene.image);
+    let image = quality.source_image(&scene.image);
     let stamp = std::fs::metadata(&image)
         .ok()
         .map(|meta| (meta.len(), meta.modified().ok()))
         .unwrap_or_default();
+    let (preset, crf) = quality.clip_encoder();
     let mut hasher = DefaultHasher::new();
     (
         &image,
         stamp,
         motion,
         frame_count(secs),
-        upscale::LABEL,
-        CLIP_PRESET,
-        CLIP_CRF,
+        quality.label(),
+        preset,
+        crf,
     )
         .hash(&mut hasher);
+    let prefix = match quality {
+        Quality::Draft => "draft-clip",
+        Quality::Final => "clip",
+    };
     dir.join(format!(
-        "clip-{}-{:016x}.mp4",
+        "{prefix}-{}-{:016x}.mp4",
         scene.position,
         hasher.finish()
     ))
@@ -470,6 +573,7 @@ fn render_atomically(
 pub fn export(
     scenes: &[SceneSource],
     media_dir: &Path,
+    quality: Quality,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<PathBuf, AppError> {
@@ -496,6 +600,7 @@ pub fn export(
                 scene,
                 motion_for(scene.position),
                 plan.clip_secs[index],
+                quality,
             )
         })
         .collect();
@@ -523,11 +628,11 @@ pub fn export(
     let mut done = 0.0;
     for &index in &to_render {
         let (motion, secs) = (motion_for(scenes[index].position), plan.clip_secs[index]);
-        let image = best_image(&scenes[index].image);
+        let image = quality.source_image(&scenes[index].image);
         report("clip", index + 1, done);
         render_atomically(
             &ffmpeg,
-            |out| clip_args(&image, motion, secs, out),
+            |out| clip_args(&image, motion, secs, quality, out),
             &clips[index],
             cancel,
             |frame| report("clip", index + 1, done + frame as f64),
@@ -535,7 +640,10 @@ pub fn export(
         done += clip_frames(index);
     }
     let audios: Vec<PathBuf> = scenes.iter().map(|scene| scene.audio.clone()).collect();
-    let target = video_path(media_dir);
+    let target = match quality {
+        Quality::Draft => draft_path(media_dir),
+        Quality::Final => video_path(media_dir),
+    };
     report("join", scene_count, done);
     // Under a second per scene, so the cancel flag is only checked between scenes.
     let measured: Vec<Option<Measurement>> = audios
@@ -549,12 +657,14 @@ pub fn export(
         .collect::<Result<_, _>>()?;
     render_atomically(
         &ffmpeg,
-        |out| assemble_args(&clips, &audios, &measured, &plan, out),
+        |out| assemble_args(&clips, &audios, &measured, &plan, quality, out),
         &target,
         cancel,
         |frame| report("join", scene_count, done + frame as f64 * ASSEMBLY_WEIGHT),
     )?;
-    write_subtitles(&target, scenes, &narration, &plan)?;
+    if quality == Quality::Final {
+        write_subtitles(&target, scenes, &narration, &plan)?;
+    }
     report("join", scene_count, total);
     Ok(target)
 }
@@ -603,24 +713,25 @@ mod tests {
 
     #[test]
     fn motion_filter_uses_fractional_perspective_and_the_exact_output_size() {
-        let filter = motion_filter(Motion::ZoomIn, 300);
+        let filter = motion_filter(Motion::ZoomIn, 300, Quality::Final);
         assert!(filter.starts_with(
-            "scale=3840:2160:flags=lanczos,loop=loop=-1:size=1:start=0,fps=30,perspective="
+            "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,crop=3840:2160,\
+             loop=loop=-1:size=1:start=0,fps=30,perspective="
         ));
         assert!(filter.contains("on/299"));
         assert!(filter.contains("eval=frame"));
         assert!(filter.ends_with("scale=3840:2160:flags=lanczos,format=yuv420p"));
         assert!(
-            motion_filter(Motion::PanLeft, 90)
+            motion_filter(Motion::PanLeft, 90, Quality::Final)
                 .ends_with("scale=3840:2160:flags=lanczos,format=yuv420p")
         );
     }
 
     #[test]
     fn zoom_out_runs_the_zoom_backwards_and_pans_move_sideways() {
-        assert!(motion_filter(Motion::ZoomOut, 100).contains("(1+0.15*(1-"));
-        let right = motion_filter(Motion::PanRight, 100);
-        let left = motion_filter(Motion::PanLeft, 100);
+        assert!(motion_filter(Motion::ZoomOut, 100, Quality::Final).contains("(1+0.15*(1-"));
+        let right = motion_filter(Motion::PanRight, 100, Quality::Final);
+        let left = motion_filter(Motion::PanLeft, 100, Quality::Final);
         assert!(right.contains("1.12"));
         assert_ne!(right, left);
     }
@@ -631,6 +742,7 @@ mod tests {
             Path::new("a.png"),
             Motion::ZoomIn,
             12.0,
+            Quality::Final,
             Path::new("c.mp4"),
         ));
         assert_eq!(&args[3..7], ["-i", "a.png", "-t", "12.000"]);
@@ -651,6 +763,7 @@ mod tests {
             &audios,
             &[None, None, None],
             &plan(&[10.0, 20.0, 5.0]),
+            Quality::Final,
             Path::new("out.mp4"),
         ));
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
@@ -688,6 +801,7 @@ mod tests {
             &[PathBuf::from("a.mp3")],
             &[None],
             &plan(&[4.0]),
+            Quality::Final,
             Path::new("o.mp4"),
         ));
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
@@ -715,6 +829,59 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_is_small_fast_and_cropped_to_the_frame() {
+        let args = text(&clip_args(
+            Path::new("a.png"),
+            Motion::ZoomIn,
+            12.0,
+            Quality::Draft,
+            Path::new("c.mp4"),
+        ));
+        let encoder = args.iter().position(|a| a == "-preset").unwrap();
+        assert_eq!(
+            &args[encoder..encoder + 4],
+            ["-preset", "ultrafast", "-crf", "23"]
+        );
+        let filter = motion_filter(Motion::ZoomIn, 300, Quality::Draft);
+        assert!(filter.starts_with(
+            "scale=640:360:force_original_aspect_ratio=increase:flags=lanczos,crop=640:360,"
+        ));
+        assert!(filter.ends_with("scale=640:360:flags=lanczos,format=yuv420p"));
+    }
+
+    #[test]
+    fn the_draft_counts_as_newer_only_when_built_after_the_final_video() {
+        let dir = temp_dir("draft-age");
+        assert!(!draft_is_newer(&dir));
+        assert_eq!(existing_draft(&dir), None);
+        std::fs::write(draft_path(&dir), b"x").unwrap();
+        assert!(existing_draft(&dir).unwrap().ends_with("video-draft.mp4"));
+        assert_eq!(existing_video(&dir), None);
+        assert!(draft_is_newer(&dir));
+
+        std::fs::write(video_path(&dir), b"x").unwrap();
+        let set_age = |path: PathBuf, secs: u64| {
+            let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        set_age(draft_path(&dir), 1_000);
+        set_age(video_path(&dir), 2_000);
+        assert!(!draft_is_newer(&dir));
+        set_age(draft_path(&dir), 3_000);
+        assert!(draft_is_newer(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quality_is_named_as_the_frontend_sends_it() {
+        for (quality, name) in [(Quality::Draft, "\"draft\""), (Quality::Final, "\"final\"")] {
+            assert_eq!(serde_json::to_string(&quality).unwrap(), name);
+            assert_eq!(serde_json::from_str::<Quality>(name).unwrap(), quality);
+        }
+    }
+
+    #[test]
     fn clip_cache_name_changes_with_the_inputs_but_not_between_runs() {
         let dir = temp_dir("cache");
         let image = dir.join("scene.png");
@@ -725,9 +892,15 @@ mod tests {
             audio: dir.join("a.mp3"),
             narration: None,
         };
-        let base = clip_cache_path(&dir, &scene, Motion::ZoomOut, 12.0);
-        assert_eq!(base, clip_cache_path(&dir, &scene, Motion::ZoomOut, 12.0));
-        assert_ne!(base, clip_cache_path(&dir, &scene, Motion::ZoomOut, 13.0));
+        let base = clip_cache_path(&dir, &scene, Motion::ZoomOut, 12.0, Quality::Final);
+        assert_eq!(
+            base,
+            clip_cache_path(&dir, &scene, Motion::ZoomOut, 12.0, Quality::Final)
+        );
+        assert_ne!(
+            base,
+            clip_cache_path(&dir, &scene, Motion::ZoomOut, 13.0, Quality::Final)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -742,12 +915,14 @@ mod tests {
             audio: dir.join("a.mp3"),
             narration: None,
         };
-        let from_original = clip_cache_path(&dir, &scene, Motion::ZoomIn, 12.0);
+        let clip = |quality| clip_cache_path(&dir, &scene, Motion::ZoomIn, 12.0, quality);
+        let from_original = clip(Quality::Final);
+        let draft = clip(Quality::Draft);
+        assert_ne!(from_original, draft);
         std::fs::write(upscale::upscaled_path(&image), b"bigger").unwrap();
-        assert_ne!(
-            from_original,
-            clip_cache_path(&dir, &scene, Motion::ZoomIn, 12.0)
-        );
+        assert_ne!(from_original, clip(Quality::Final));
+        // A draft is rendered from the original, so the 4K copy does not touch it.
+        assert_eq!(draft, clip(Quality::Draft));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -796,7 +971,8 @@ mod tests {
 
     #[test]
     fn export_rejects_an_empty_story() {
-        let err = export(&[], Path::new("/tmp"), &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        let cancel = AtomicBool::new(false);
+        let err = export(&[], Path::new("/tmp"), Quality::Final, &cancel, &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("no scenes"));
     }
 
@@ -904,7 +1080,7 @@ mod tests {
             .map(|audio| loudness::measure(&ffmpeg, audio).unwrap())
             .collect();
         let video = dir.join("out.mp4");
-        let args = assemble_args(&clips, &audios, &measured, &plan, &video);
+        let args = assemble_args(&clips, &audios, &measured, &plan, Quality::Final, &video);
         run_tool(&ffmpeg, &args, "ffmpeg").unwrap();
         assert!(video.is_file());
         std::fs::remove_dir_all(dir).unwrap();
@@ -913,7 +1089,7 @@ mod tests {
     /// Needs ffmpeg and ffprobe: `cargo test -- --ignored`.
     #[test]
     #[ignore]
-    fn export_joins_two_scenes_into_a_4k_video_with_audio() {
+    fn export_joins_two_scenes_into_a_4k_video_and_a_draft() {
         let ffmpeg = find_tool("ffmpeg").unwrap();
         let ffprobe = find_tool("ffprobe").unwrap();
         let dir = temp_dir("real");
@@ -949,7 +1125,8 @@ mod tests {
             });
         }
         let mut reports: Vec<Progress> = Vec::new();
-        let video = export(&scenes, &dir, &AtomicBool::new(false), &mut |progress| {
+        let cancel = AtomicBool::new(false);
+        let video = export(&scenes, &dir, Quality::Final, &cancel, &mut |progress| {
             reports.push(progress)
         })
         .unwrap();
@@ -996,6 +1173,40 @@ mod tests {
             "{srt}"
         );
         assert!(!srt.contains("softly"), "{srt}");
+
+        // The draft takes a picture that is not 16:9 and has no 4K copy.
+        let mut square: Vec<OsString> = [
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=400x400",
+            "-frames:v",
+            "1",
+        ]
+        .map(OsString::from)
+        .into();
+        square.push((&scenes[0].image).into());
+        run_tool(&ffmpeg, &square, "ffmpeg").unwrap();
+        let final_bytes = std::fs::read(&video).unwrap();
+        std::fs::remove_file(subtitles_path(&video)).unwrap();
+
+        let draft = export(&scenes, &dir, Quality::Draft, &cancel, &mut |_| {}).unwrap();
+
+        assert_eq!(draft, draft_path(&dir));
+        let last = args.len() - 1;
+        args[last] = (&draft).into();
+        let info = run_tool(&ffprobe, &args, "ffprobe").unwrap();
+        assert!(info.contains("video,640,360"), "{info}");
+        assert!(info.contains("audio"), "{info}");
+        let duration: f64 = info.lines().last().unwrap().trim().parse().unwrap();
+        assert!((duration - 8.0).abs() < 0.5, "{duration}");
+        assert!(!subtitles_path(&draft).exists());
+        assert!(!subtitles_path(&video).exists());
+        assert_eq!(std::fs::read(&video).unwrap(), final_bytes);
+        assert!(draft_is_newer(&dir));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

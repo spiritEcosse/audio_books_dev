@@ -63,18 +63,27 @@ describe("scene cards", () => {
     expect(cardProgress(both, 0, [{ key: "audio:0", label: "" }]).running).toBe(true);
   });
 
-  it("blocks the video on missing files and only warns about the rest", () => {
-    expect(sceneReadiness(media([]), 0)).toEqual({ problems: ["нет картинки", "нет озвучки"], blocked: true });
-    const small = media([asset({ upscaled: null }), asset({ kind: "audio", stale: true })]);
-    expect(sceneReadiness(small, 0)).toEqual({
-      problems: ["озвучка устарела", "картинка не в 4K"],
-      blocked: false,
+  it("blocks both videos on missing files", () => {
+    const missing = ["нет картинки", "нет озвучки"];
+    expect(sceneReadiness(media([]), 0)).toEqual({ draft: missing, final: missing });
+  });
+
+  it("lets a draft take outdated files and small pictures, but not the 4K video", () => {
+    const rough = media([asset({ upscaled: null, stale: true }), asset({ kind: "audio", stale: true })]);
+    expect(sceneReadiness(rough, 0)).toEqual({
+      draft: [],
+      final: ["озвучка устарела", "картинка устарела", "картинка не в 4K"],
     });
+    const done = media([asset({}), asset({ kind: "audio", upscaled: null })]);
+    expect(sceneReadiness(done, 0)).toEqual({ draft: [], final: [] });
   });
 
   it("groups problems by scene number", () => {
     const scenes = [0, 1].map((position) => ({ id: position, position, text: "", image_prompt: "" }));
-    expect(groupProblems(media([]), scenes)).toBe("нет картинки — 1, 2; нет озвучки — 1, 2");
+    expect(groupProblems(media([]), scenes, "draft")).toBe("нет картинки — 1, 2; нет озвучки — 1, 2");
+    const small = media([asset({ upscaled: null }), asset({ kind: "audio" })]);
+    expect(groupProblems(small, scenes.slice(0, 1), "draft")).toBe("");
+    expect(groupProblems(small, scenes.slice(0, 1), "final")).toBe("картинка не в 4K — 1");
   });
 });
 
