@@ -76,6 +76,11 @@ export function visibilityText(privacy: string | null, publishAt: string | null)
   return "YouTube не сообщил доступ";
 }
 
+/** Whether the backend refused a thumbnail because the channel is not verified (`upload.rs`, its message). */
+export function needsVerification(thumbnailError: string | null): boolean {
+  return thumbnailError?.includes("Подтвердите канал") ?? false;
+}
+
 export function percentLabel(percent: number): string {
   return `${Math.floor(percent)}%`;
 }

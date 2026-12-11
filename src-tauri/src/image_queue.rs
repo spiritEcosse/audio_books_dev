@@ -24,7 +24,7 @@ const MAX_REFERENCE_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 const ESTIMATE_SYSTEM: &str = r#"You operate ElevenLabs tools only and never any other tool. Follow the steps exactly.
 1. Call creative_create_flow once and remember its flow_id.
-2. For EVERY item call creative_generate_image with: prompt = the item's "prompt" copied character for character (never change, translate, fix, shorten or remove anything), model_id = the item's "model_id", flow_id = the flow from step 1, generations_count 1, estimate_only true. Make these calls in parallel in one step. Never call creative_generate_image without estimate_only true.
+2. For EVERY item call creative_generate_image with: prompt = the item's "prompt" copied character for character (never change, translate, fix, shorten or remove anything), model_id = the item's "model_id", flow_id = the flow from step 1, aspect_ratio = the item's "aspect_ratio" (leave it out when the item has none), generations_count 1, estimate_only true. Make these calls in parallel in one step. Never call creative_generate_image without estimate_only true.
 3. Reply with ONLY one JSON object and nothing else: {"estimates":[{"position":<int>,"credits":<number from the tool's estimate.credits>}],"errors":[{"position":<int>,"message":"<reason>"}]}"#;
 
 const UPLOAD_SYSTEM: &str = r#"You operate ElevenLabs tools only and never any other tool. Follow the steps exactly.
@@ -35,7 +35,7 @@ const UPLOAD_SYSTEM: &str = r#"You operate ElevenLabs tools only and never any o
 const GENERATE_SYSTEM: &str = r#"You operate ElevenLabs tools only and never any other tool. Follow the steps exactly.
 1. The task names a flow_id; use it for every call (nodes of different flows cannot be connected). If it says none, call creative_create_flow once and use that flow_id.
 2. For EVERY entry of "assets" call creative_finalize_asset_upload with its asset_id and the flow_id, in parallel in one step. Remember the node_id returned for each asset's key.
-3. For EVERY item call creative_generate_image with: prompt = the item's "prompt" copied character for character (never change, translate, fix, shorten or remove anything), model_id = the item's "model_id", flow_id, connect_from = the node_ids belonging to the keys in the item's "references" (leave connect_from out when the item has none), generations_count 1, and NO estimate_only. Make these calls in parallel in one step. Call it at most once per item: a repeated call is charged again, so never retry, even after an error. Remember which session_id belongs to which item.
+3. For EVERY item call creative_generate_image with: prompt = the item's "prompt" copied character for character (never change, translate, fix, shorten or remove anything), model_id = the item's "model_id", flow_id, connect_from = the node_ids belonging to the keys in the item's "references" (leave connect_from out when the item has none), aspect_ratio = the item's "aspect_ratio" (leave it out when the item has none), generations_count 1, and NO estimate_only. Make these calls in parallel in one step. Call it at most once per item: a repeated call is charged again, so never retry, even after an error. Remember which session_id belongs to which item.
 4. Do NOT wait for the generations and do NOT call creative_get_flow_run_status: the app collects the results later. Reply right away with ONLY one JSON object and nothing else: {"started":[{"position":<int>,"flow_id":"<the flow_id>","session_id":"<the session_id returned for that item's generate call>"}],"errors":[{"position":<int>,"message":"<reason>"}]}"#;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +47,8 @@ pub struct QueuedImage {
     /// Files to wire in as references: the characters of the scene, else the anchor image (for other scenes),
     /// and the scene's own custom one.
     pub references: Vec<PathBuf>,
+    /// Asked of the model; `None` leaves its default.
+    pub aspect_ratio: Option<&'static str>,
 }
 
 /// The scene whose image sets the style: the first one with an image or a prompt to make it from (blank scenes
@@ -109,9 +111,23 @@ pub fn queued_images(conn: &Connection, story_id: i64) -> Result<Vec<QueuedImage
                 model_id: row.model_id,
                 estimate_credits: row.estimate_credits,
                 references,
+                aspect_ratio: None,
             })
         })
         .collect()
+}
+
+/// What a picture of the story as a whole is drawn after: its characters, else the anchor image.
+pub fn story_references(conn: &Connection, story_id: i64) -> Result<Vec<PathBuf>, AppError> {
+    let characters = characters::list(conn, story_id)?;
+    if characters.is_empty() {
+        let anchor = anchor_position(conn, story_id)?;
+        return Ok(anchor_image(conn, story_id, anchor)?.into_iter().collect());
+    }
+    Ok(characters
+        .into_iter()
+        .map(|character| PathBuf::from(character.file_path))
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,18 +179,23 @@ fn keys_of(item: &QueuedImage, files: &[ReferenceFile]) -> Vec<String> {
         .collect()
 }
 
-fn estimate_json(items: &[QueuedImage]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|i| json!({ "position": i.position, "prompt": i.prompt, "model_id": i.model_id }))
-        .collect()
+/// One item as Claude is told about it.
+fn item_json(item: &QueuedImage) -> Value {
+    let mut json =
+        json!({ "position": item.position, "prompt": item.prompt, "model_id": item.model_id });
+    if let Some(ratio) = item.aspect_ratio {
+        json["aspect_ratio"] = json!(ratio);
+    }
+    json
 }
 
 /// Exact prices (estimate_only, nothing is charged) for the queued images. References do not change the
 /// price, so none are uploaded. Blocking.
 pub fn estimate(cwd: &Path, items: &[QueuedImage]) -> Result<Vec<(i64, f64)>, AppError> {
-    let prompt =
-        media_queue::items_prompt("Estimate the price of these images", estimate_json(items));
+    let prompt = media_queue::items_prompt(
+        "Estimate the price of these images",
+        items.iter().map(item_json).collect(),
+    );
     let turns = ESTIMATE_BASE_TURNS + TURNS_PER_ITEM * items.len() as u32;
     let reply = claude::run_connector(
         cwd,
@@ -254,7 +275,11 @@ pub fn start(cwd: &Path, items: &[QueuedImage]) -> Result<StartReport, AppError>
         .collect();
     let items_json: Vec<Value> = items
         .iter()
-        .map(|i| json!({ "position": i.position, "prompt": i.prompt, "model_id": i.model_id, "references": keys_of(i, &files) }))
+        .map(|i| {
+            let mut json = item_json(i);
+            json["references"] = json!(keys_of(i, &files));
+            json
+        })
         .collect();
     let prompt = format!(
         "Generate these images.\nflow_id: {}\nassets: {}\nitems: {}",
@@ -354,7 +379,21 @@ mod tests {
             model_id: "m".into(),
             estimate_credits: None,
             references,
+            aspect_ratio: None,
         }
+    }
+
+    #[test]
+    fn the_aspect_ratio_is_sent_only_for_items_that_ask_for_one() {
+        let mut wide = item(0, Vec::new());
+        wide.aspect_ratio = Some("16:9");
+
+        assert_eq!(item_json(&wide)["aspect_ratio"], "16:9");
+        assert!(
+            item_json(&item(0, Vec::new()))
+                .get("aspect_ratio")
+                .is_none()
+        );
     }
 
     #[test]

@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS youtube_uploads (
     upload     TEXT NOT NULL,
     PRIMARY KEY (story_id, channel_id)
 );
+-- The video cover of a story (`thumbnail.rs`): the saved settings as JSON and the generated picture. `session_id` and
+-- `flow_id` are set while a paid generation waits to be collected; `launching` while one is being started, so that a
+-- quit in between still shows that credits may have been charged.
+CREATE TABLE IF NOT EXISTS thumbnails (
+    story_id   INTEGER PRIMARY KEY REFERENCES stories(id) ON DELETE CASCADE,
+    settings   TEXT,
+    prompt     TEXT NOT NULL DEFAULT '',
+    picture    TEXT,
+    session_id TEXT,
+    flow_id    TEXT,
+    error      TEXT,
+    launching  INTEGER NOT NULL DEFAULT 0
+);
 -- Names and pictures only: the tokens are in the Keychain.
 CREATE TABLE IF NOT EXISTS youtube_channels (
     id        TEXT PRIMARY KEY,

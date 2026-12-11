@@ -229,6 +229,8 @@ export interface YoutubeUpload {
   publish_at: string | null;
   subtitles: "none" | "uploaded" | "pending";
   captions_error: string | null;
+  thumbnail: "none" | "uploaded" | "pending";
+  thumbnail_error: string | null;
   unfinished: boolean;
   already_uploaded: boolean;
 }
@@ -249,7 +251,62 @@ export interface YoutubeProgress {
   percent: number;
 }
 
+export type ThumbnailSource = "scene" | "generated";
+export type ThumbnailStyle = "bottom" | "left" | "none";
+
+export interface ThumbnailSettings {
+  source: ThumbnailSource;
+  scene_id: number | null;
+  text: string;
+  /** Until the user edits it, the text follows the video title. */
+  text_edited: boolean;
+  style: ThumbnailStyle;
+}
+
+export interface GeneratedPicture {
+  /** "generating": paid for and not collected yet, whether or not a command is running. */
+  status: "none" | "generating" | "ready" | "failed";
+  prompt: string;
+  path: string | null;
+  error: string | null;
+}
+
+/** A scene with a finished image; `number` counts from one. */
+export interface ThumbnailScene {
+  scene_id: number;
+  number: number;
+  path: string;
+}
+
+export interface ThumbnailState {
+  /** Null when never saved. */
+  settings: ThumbnailSettings | null;
+  /** The rendered thumbnail.jpg. */
+  file: string | null;
+  scenes: ThumbnailScene[];
+  generated: GeneratedPicture;
+  default_prompt: string;
+}
+
 export const api = {
+  getThumbnail: (storyId: number) => invoke<ThumbnailState>("get_thumbnail", { storyId }),
+  /** A data: URL of the source picture, so that drawing it does not taint the canvas. */
+  thumbnailSource: (storyId: number, source: ThumbnailSource, sceneId: number | null) =>
+    invoke<string>("thumbnail_source", { storyId, source, sceneId }),
+  /** `jpegBase64` has no data: prefix. Returns the path of the written file. */
+  saveThumbnail: (storyId: number, settings: ThumbnailSettings, jpegBase64: string) =>
+    invoke<string>("save_thumbnail", { storyId, settings, jpegBase64 }),
+  /** ElevenLabs credits. Free. */
+  estimateThumbnail: (storyId: number, prompt: string) => invoke<number>("estimate_thumbnail", { storyId, prompt }),
+  /** Spends credits. */
+  generateThumbnail: (storyId: number, prompt: string) =>
+    invoke<ThumbnailState>("generate_thumbnail", { storyId, prompt }),
+  /** Free: fetches a generation that was paid for. */
+  collectThumbnail: (storyId: number) => invoke<ThumbnailState>("collect_thumbnail", { storyId }),
+  /** Gives up on a paid generation, so that it can be paid again. */
+  abandonThumbnail: (storyId: number) => invoke<ThumbnailState>("abandon_thumbnail", { storyId }),
+  retryYoutubeThumbnail: (storyId: number, channelId: string) =>
+    invoke<YoutubeUpload>("retry_youtube_thumbnail", { storyId, channelId }),
   getYoutube: (storyId: number) => invoke<YoutubeInfo>("get_youtube", { storyId }),
   forgetLegacyYoutube: () => invoke<void>("forget_legacy_youtube"),
   youtubeChannels: () => invoke<YoutubeChannels>("youtube_channels"),
