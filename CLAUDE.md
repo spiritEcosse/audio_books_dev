@@ -31,6 +31,8 @@ All changes reach `main` through a pull request. Never commit, merge or push to 
 5. Watch with `gh pr checks --watch`. If a check fails, fix it in the same worktree and push again; never bypass the check.
 6. Only after `gh pr view --json state` reports `MERGED`: from the main checkout run `git pull --ff-only` on `main`, `git worktree remove ../worktrees/<name>` and `git branch -d <type>/<name>`. If the worktree has uncommitted files, ask instead of forcing removal.
 
+Dependabot ignores Tauri minor updates (a crate and its npm package must share one); `.github/workflows/watch-tauri.yml` checks weekly and opens an issue per new minor that is out on both sides, to bump them in one PR.
+
 The repository is public: never commit keys, `.env`, databases or the user's stories and media.
 
 ## Subagents

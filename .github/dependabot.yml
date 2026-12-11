@@ -1,4 +1,8 @@
 version: 2
+
+# Dependabot updates npm and cargo in separate pull requests, and `tauri build` fails when a Tauri crate and its npm
+# package are on different minors. So these minors are ignored (patches still come); watch-tauri.yml opens an issue to
+# bump both sides together. Security updates are not held back: Dependabot applies `update-types` to version updates only.
 updates:
   - package-ecosystem: npm
     directory: /
@@ -7,6 +11,13 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "@tauri-apps/cli"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "@tauri-apps/plugin-opener"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
@@ -14,6 +25,11 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "tauri"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "tauri-plugin-opener"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

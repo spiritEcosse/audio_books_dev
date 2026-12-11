@@ -1,0 +1,133 @@
+name: Watch for a new Tauri minor
+
+# `tauri build` fails when a crate and its npm packages are on different minors, and Dependabot updates the two sides
+# in separate pull requests, so it ignores these minors (see .github/dependabot.yml). Once a newer stable minor is out
+# on both sides, this opens one issue to bump them together. Not part of CI: a failure means the check itself did not
+# work, not that the app is broken.
+
+on:
+  schedule:
+    - cron: '23 6 * * 1' # Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once could both find no issue and open two.
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  watch:
+    name: Check crates.io and npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Open an issue when a new minor is out on both sides
+        shell: bash # with pipefail, unlike the default shell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Downloads go outside the checkout. -f turns an HTTP error into a failed run.
+          tmp=$(mktemp -d)
+          fetch() { curl -fsS --retry 3 --max-time 60 -A tauri-watch-ci "$@"; }
+
+          # "<major>.<minor>" of a crate in the lockfile. It must be there exactly once.
+          locked() {
+            local minor
+            minor=$(awk -v name="name = \"$1\"" '$0 == name { getline; print }' src-tauri/Cargo.lock |
+              sed -nE 's/^version = "([0-9]+\.[0-9]+)\.[0-9]+(\+[^"]*)?"$/\1/p')
+            if [[ ! $minor =~ ^[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::cannot read one version of $1 from src-tauri/Cargo.lock" >&2
+              return 1
+            fi
+            echo "$minor"
+          }
+
+          # Both print a JSON array of the versions that are not withdrawn. The crates.io index (what Cargo
+          # resolves from) has one JSON line per published version.
+          crate_versions() { # <index path> <output file>
+            fetch "https://index.crates.io/$1" |
+              jq -cs 'if length > 0 and all(.[]; (.vers | type) == "string" and (.yanked | type) == "boolean")
+                then map(select(.yanked == false).vers) else error("unexpected crates.io index data") end' >"$2"
+          }
+          npm_versions() { # <package> <output file>
+            fetch -H 'Accept: application/vnd.npm.install-v1+json' "https://registry.npmjs.org/${1/\//%2F}" |
+              jq -ce --arg name "$1" 'if .name == $name and (.versions | type) == "object" and (.versions | length) > 0
+                then [.versions | to_entries[] | select(.value.deprecated | not) | .key]
+                else error("unexpected npm data for \($name)") end' >"$2"
+          }
+
+          # Prints the highest minor of the locked major that is newer than the locked one and has a stable release
+          # in every file, or nothing. Anything it does not understand is an error, so it cannot pass for "no news".
+          newer_minor() { # <locked minor> <versions file>...
+            local current=$1
+            shift
+            jq -rs --arg locked "$current" '
+              def minors:
+                map(split("+")[0] | select(contains("-") | not)
+                  | (capture("^(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.[0-9]+$") // error("unexpected version: \(.)"))
+                  | [(.major | tonumber), (.minor | tonumber)])
+                | unique;
+              ($locked | split(".") | map(tonumber)) as $now
+              | map(minors)
+              # A registry without the locked minor gave incomplete or wrong data.
+              | if all(.[]; any(.[]; . == $now)) then . else error("the locked \($locked) is missing in a registry") end
+              | reduce .[1:][] as $next (.[0]; . - (. - $next))
+              | map(select(.[0] == $now[0] and .[1] > $now[1]))
+              | if length == 0 then empty else max | "\(.[0]).\(.[1])" end
+            ' "$@"
+          }
+
+          # Opens the issue unless this workflow already did, whether it is still open or not.
+          report() { # <crate> <minor> <title> <body>
+            local marker="<!-- watch-tauri: $1 $2 -->" bodies
+            # Only the workflow's own issues count: anyone can write the marker into a public issue.
+            bodies=$(gh api --paginate "repos/$REPO/issues?state=all&per_page=100" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body // ""')
+            if [[ $bodies == *"$marker"* ]]; then
+              echo "$1 $2 is already reported"
+              return 0
+            fi
+            gh api "repos/$REPO/issues" --silent -f title="$3" -f body="$marker
+          $4"
+            echo "opened an issue for $1 $2"
+          }
+
+          tauri=$(locked tauri)
+          crate_versions ta/ur/tauri "$tmp/tauri"
+          npm_versions @tauri-apps/api "$tmp/api"
+          npm_versions @tauri-apps/cli "$tmp/cli"
+          found=$(newer_minor "$tauri" "$tmp/tauri" "$tmp/api" "$tmp/cli")
+          if [ -z "$found" ]; then
+            echo "tauri: nothing newer than $tauri on both sides"
+          else
+            report tauri "$found" "chore(deps): bump Tauri to $found on both sides" \
+              "Tauri $found is out as the \`tauri\` crate, \`@tauri-apps/api\` and \`@tauri-apps/cli\`; the lockfile has $tauri. Dependabot ignores this minor, so bump them together in one pull request:
+
+          - in \`src-tauri\`: \`cargo update -p tauri -p tauri-build\`
+          - \`pnpm update @tauri-apps/api @tauri-apps/cli\`
+
+          Then check that \`pnpm tauri build\` passes."
+          fi
+
+          opener=$(locked tauri-plugin-opener)
+          crate_versions ta/ur/tauri-plugin-opener "$tmp/opener-crate"
+          npm_versions @tauri-apps/plugin-opener "$tmp/opener-npm"
+          found=$(newer_minor "$opener" "$tmp/opener-crate" "$tmp/opener-npm")
+          if [ -z "$found" ]; then
+            echo "tauri-plugin-opener: nothing newer than $opener on both sides"
+          else
+            report tauri-plugin-opener "$found" "chore(deps): bump the Tauri opener plugin to $found on both sides" \
+              "The opener plugin $found is out as the \`tauri-plugin-opener\` crate and \`@tauri-apps/plugin-opener\`; the lockfile has $opener. Dependabot ignores this minor, so bump them together in one pull request:
+
+          - in \`src-tauri\`: \`cargo update -p tauri-plugin-opener\`
+          - \`pnpm update @tauri-apps/plugin-opener\`
+
+          Then check that \`pnpm tauri build\` passes."
+          fi
