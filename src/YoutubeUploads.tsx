@@ -1,6 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { YoutubeChannel, YoutubeChannelUpload } from "./api";
-import { visibilityText } from "./youtubeForm";
+import { needsVerification, visibilityText } from "./youtubeForm";
 
 interface Props {
   uploads: readonly YoutubeChannelUpload[];
@@ -59,7 +59,7 @@ function UploadResult(props: {
           {upload.thumbnail === "pending" && (
             <p className="error">
               Обложка не загружена. {upload.thumbnail_error}{" "}
-              {upload.thumbnail_error?.includes(VERIFY_URL) && (
+              {needsVerification(upload.thumbnail_error) && (
                 <button type="button" className="linklike" onClick={() => open(VERIFY_URL)}>
                   Подтвердить канал
                 </button>
