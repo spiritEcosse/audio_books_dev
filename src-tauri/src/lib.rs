@@ -10,6 +10,8 @@ mod image_queue;
 mod loudness;
 mod media;
 mod media_queue;
+mod music;
+mod music_bed;
 mod profiles;
 mod scene_changes;
 mod scene_moves;
@@ -922,9 +924,10 @@ async fn export_video(
     quality: video::Quality,
 ) -> Result<MediaInfo, AppError> {
     let (taken, cancel) = state.export.take("another video is being built")?;
-    let sources = {
+    let (sources, music) = {
         let conn = state.conn()?;
-        export_sources(&conn, story_id, quality)?
+        let sources = export_sources(&conn, story_id, quality)?;
+        (sources, music::chosen(&conn, &state.workspace)?)
     };
     let media_dir = media::story_media_dir(&state.workspace, story_id);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -940,7 +943,14 @@ async fn export_video(
                 },
             );
         };
-        video::export(&sources, &media_dir, quality, &cancel, &mut report)
+        video::export(
+            &sources,
+            &media_dir,
+            quality,
+            music.as_ref(),
+            &cancel,
+            &mut report,
+        )
     })
     .await
     .map_err(|e| AppError::new(format!("export stopped: {e}")))?;
@@ -1223,6 +1233,11 @@ pub fn run() {
             upscale_images,
             export_video,
             cancel_export,
+            music::list_music,
+            music::add_music_track,
+            music::select_music_track,
+            music::remove_music_track,
+            music::set_music_volume,
             thumbnail::get_thumbnail,
             thumbnail::thumbnail_source,
             thumbnail::save_thumbnail,

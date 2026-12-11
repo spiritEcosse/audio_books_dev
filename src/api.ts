@@ -288,7 +288,31 @@ export interface ThumbnailState {
   default_prompt: string;
 }
 
+export type MusicVolume = "quiet" | "medium" | "loud";
+
+export interface MusicTrack {
+  id: string;
+  name: string;
+  path: string;
+  /** Null when the length could not be read. */
+  seconds: number | null;
+}
+
+/** The background music of every export. */
+export interface MusicSettings {
+  tracks: MusicTrack[];
+  /** Null: no music. */
+  selected: string | null;
+  volume: MusicVolume;
+}
+
 export const api = {
+  listMusic: () => invoke<MusicSettings>("list_music"),
+  addMusicTrack: (fileName: string, bytes: number[]) =>
+    invoke<MusicSettings>("add_music_track", { fileName, bytes }),
+  selectMusicTrack: (id: string | null) => invoke<MusicSettings>("select_music_track", { id }),
+  removeMusicTrack: (id: string) => invoke<MusicSettings>("remove_music_track", { id }),
+  setMusicVolume: (volume: MusicVolume) => invoke<MusicSettings>("set_music_volume", { volume }),
   getThumbnail: (storyId: number) => invoke<ThumbnailState>("get_thumbnail", { storyId }),
   /** A data: URL of the source picture, so that drawing it does not taint the canvas. */
   thumbnailSource: (storyId: number, source: ThumbnailSource, sceneId: number | null) =>

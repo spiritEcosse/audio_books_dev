@@ -83,6 +83,11 @@ pub fn measure(ffmpeg: &Path, audio: &Path) -> Result<Option<Measurement>, AppEr
     parse_measurement(&log)
 }
 
+/// The integrated loudness of a file in LUFS, `None` for a silent one.
+pub fn integrated(ffmpeg: &Path, audio: &Path) -> Result<Option<f64>, AppError> {
+    Ok(measure(ffmpeg, audio)?.and_then(|measured| measured.input_i.parse().ok()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
