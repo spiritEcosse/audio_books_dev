@@ -8,6 +8,8 @@ import {
   type YoutubeProgress,
 } from "./api";
 import { ChannelBadge } from "./ChannelBadge";
+import { ThumbnailPanel } from "./ThumbnailPanel";
+import { Autosave } from "./thumbnailSave";
 import { videoSrc } from "./videoSrc";
 import { YoutubeFields } from "./YoutubeFields";
 import { blockers, percentLabel, selectedChannel } from "./youtubeForm";
@@ -20,12 +22,14 @@ const POLL_MS = 3000;
 /** How stale "now" may be when checking a scheduled time; the backend checks it again. */
 const CLOCK_MS = 30_000;
 
-type Work = "draft" | "upload" | "captions";
+type Work = "draft" | "upload" | "captions" | "thumbnail";
 
 interface Props {
   storyId: number;
   /** Changes when the exported videos change, to look again. */
   videosKey: string;
+  /** Changes when the pictures a thumbnail can be made from change. */
+  imagesKey: string;
   /** Told when an upload starts or moves, so the tab can show it while another one is open. */
   onProgress: (label: string | null) => void;
   /** Changes when the settings were open, where channels come and go. */
@@ -34,7 +38,7 @@ interface Props {
 }
 
 /** Choose a channel, fill in the form and upload an exported video. */
-export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, onProgress }: Props) {
+export function YoutubePanel({ storyId, videosKey, imagesKey, channelsKey, onOpenSettings, onProgress }: Props) {
   const [info, setInfo] = useState<YoutubeInfo | null>(null);
   const [list, setList] = useState<YoutubeChannels | null>(null);
   const [form, setForm] = useState<YoutubeForm | null>(null);
@@ -44,6 +48,7 @@ export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, 
   const [againFor, setAgainFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const edited = useRef(false);
+  const [thumbnailSave] = useState(() => new Autosave(SAVE_DELAY_MS));
   const [now, setNow] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
@@ -139,6 +144,8 @@ export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, 
       setPercent(0);
       const chosenForm = { ...form, channel_id: channel.id };
       change(chosenForm);
+      // What the preview shows is what has to be on disk.
+      await thumbnailSave.flush();
       await api.uploadYoutube(storyId, chosenForm, again);
       setAgainFor(null);
     });
@@ -202,6 +209,13 @@ export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, 
             </>
           )}
         </section>
+        <ThumbnailPanel
+          storyId={storyId}
+          title={form.title}
+          imagesKey={imagesKey}
+          autosave={thumbnailSave}
+          locked={uploading}
+        />
         <section className="panel" aria-label="Загрузка">
           {channel && previous?.already_uploaded && !uploading && (
             <label className="check">
@@ -245,7 +259,8 @@ export function YoutubePanel({ storyId, videosKey, channelsKey, onOpenSettings, 
               uploads={info.uploads}
               channels={list.channels}
               busy={work !== null}
-              onRetry={(id) => void perform("captions", () => api.retryYoutubeCaptions(storyId, id))}
+              onRetryCaptions={(id) => void perform("captions", () => api.retryYoutubeCaptions(storyId, id))}
+              onRetryThumbnail={(id) => void perform("thumbnail", () => api.retryYoutubeThumbnail(storyId, id))}
             />
           )}
         </section>

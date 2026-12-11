@@ -1,4 +1,4 @@
-//! `videos.insert` with the resumable protocol, and `captions.insert`.
+//! `videos.insert` with the resumable protocol, `captions.insert` and `thumbnails.set`.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -19,6 +19,8 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ATTEMPTS: u32 = 5;
 const BOUNDARY: &str = "audiobooks-caption-boundary";
 pub const CANCELLED_MESSAGE: &str = "upload cancelled";
+const UNVERIFIED_MESSAGE: &str = "YouTube не принял обложку: свои обложки доступны только подтверждённым \
+каналам. Подтвердите канал на https://www.youtube.com/verify и повторите загрузку обложки.";
 
 pub struct Api {
     pub base: String,
@@ -65,15 +67,24 @@ fn header(response: &Response<ureq::Body>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A refusal from the API in words the user can act on.
-fn refusal(mut response: Response<ureq::Body>) -> AppError {
-    let status = response.status().as_u16();
-    let body: Value = response
+/// The error body of a refusal; `Null` when there is none to read.
+fn error_body(response: &mut Response<ureq::Body>) -> Value {
+    response
         .body_mut()
         .read_to_string()
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// A refusal from the API in words the user can act on.
+fn refusal(mut response: Response<ureq::Body>) -> AppError {
+    let status = response.status().as_u16();
+    let body = error_body(&mut response);
+    explain(status, &body)
+}
+
+fn explain(status: u16, body: &Value) -> AppError {
     let reason = body["error"]["errors"][0]["reason"].as_str().unwrap_or("");
     let message = body["error"]["message"].as_str().unwrap_or("");
     AppError::new(match (status, reason) {
@@ -299,6 +310,29 @@ pub fn captions(api: &Api, video_id: &str, srt: &str) -> Result<(), AppError> {
     }
 }
 
+/// Sets the video's own thumbnail from a JPEG. Only verified channels may.
+pub fn thumbnail(api: &Api, video_id: &str, jpeg: &[u8]) -> Result<(), AppError> {
+    let url = format!(
+        "{}/upload/youtube/v3/thumbnails/set?videoId={video_id}&uploadType=media",
+        api.base
+    );
+    let mut response = agent()
+        .post(&url)
+        .header("Authorization", &api.bearer()?)
+        .header("Content-Type", "image/jpeg")
+        .send(jpeg)
+        .map_err(unreachable)?;
+    let status = response.status().as_u16();
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let body = error_body(&mut response);
+    if status == 403 && body["error"]["errors"][0]["reason"] == "forbidden" {
+        return Err(AppError::new(UNVERIFIED_MESSAGE));
+    }
+    Err(explain(status, &body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::fake::Server;
@@ -441,6 +475,31 @@ mod tests {
             body.contains(r#""videoId":"vid""#) && body.contains("1\nsrt text"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn the_thumbnail_goes_as_a_jpeg_and_an_unverified_channel_is_told_what_to_do() {
+        let forbidden = r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#;
+        let quota = r#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#;
+        let server = Server::start(&[
+            ("200 OK", "", "{}"),
+            ("403 Forbidden", "", forbidden),
+            ("403 Forbidden", "", quota),
+        ]);
+        let send = || thumbnail(&api(&server), "vid", b"jpeg");
+
+        send().unwrap();
+        let unverified = send().unwrap_err().to_string();
+        assert!(unverified.contains("https://www.youtube.com/verify"));
+        assert!(send().unwrap_err().to_string().contains("quota"));
+
+        let request = &server.requests()[0];
+        assert_eq!(
+            request.line,
+            "POST /upload/youtube/v3/thumbnails/set?videoId=vid&uploadType=media"
+        );
+        assert_eq!(request.header("content-type"), "image/jpeg");
+        assert_eq!(request.body, b"jpeg");
     }
 
     #[test]

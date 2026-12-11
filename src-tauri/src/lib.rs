@@ -16,6 +16,7 @@ mod scene_moves;
 mod slot;
 mod stats;
 mod subtitles;
+mod thumbnail;
 mod upscale;
 mod video;
 mod youtube;
@@ -1026,6 +1027,7 @@ async fn generate_character(
         model_id,
         estimate_credits: None,
         references: Vec::new(),
+        aspect_ratio: None,
     };
     let results = tauri::async_runtime::spawn_blocking(move || {
         image_queue::generate(&workspace, &dir, &[item])
@@ -1178,6 +1180,7 @@ pub fn run() {
                 export: Slot::default(),
             });
             app.manage(youtube::commands::YoutubeState::default());
+            app.manage(thumbnail::Launches::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1220,6 +1223,13 @@ pub fn run() {
             upscale_images,
             export_video,
             cancel_export,
+            thumbnail::get_thumbnail,
+            thumbnail::thumbnail_source,
+            thumbnail::save_thumbnail,
+            thumbnail::estimate_thumbnail,
+            thumbnail::generate_thumbnail,
+            thumbnail::collect_thumbnail,
+            thumbnail::abandon_thumbnail,
             youtube::accounts::youtube_channels,
             youtube::accounts::forget_legacy_youtube,
             youtube::accounts::connect_youtube,
@@ -1230,6 +1240,7 @@ pub fn run() {
             youtube::commands::upload_youtube,
             youtube::commands::cancel_youtube_upload,
             youtube::commands::retry_youtube_captions,
+            youtube::commands::retry_youtube_thumbnail,
             youtube::commands::draft_youtube
         ])
         .run(tauri::generate_context!())

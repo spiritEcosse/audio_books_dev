@@ -13,7 +13,7 @@ use super::job::{self, View};
 use super::upload;
 use crate::error::AppError;
 use crate::slot::Slot;
-use crate::{AppState, claude, db, media, selected_model, video};
+use crate::{AppState, claude, db, media, selected_model, thumbnail, video};
 
 const PROGRESS_EVENT: &str = "youtube-progress";
 
@@ -148,6 +148,7 @@ fn upload_story(
             })
         })
         .transpose()?;
+    let thumbnail = thumbnail::read(&media_dir)?;
     let previous = {
         let conn = state.conn()?;
         job::save_form(&conn, story_id, &form)?;
@@ -163,6 +164,7 @@ fn upload_story(
         video: &file,
         metadata,
         subtitles,
+        thumbnail,
         again,
     };
     let mut save =
@@ -182,7 +184,7 @@ fn upload_story(
     }
 }
 
-/// Uploads an exported video with the form's choices, then its subtitles. A cancel is not an error: the session is
+/// Uploads an exported video with the form's choices, then its subtitles and thumbnail. A cancel is not an error: the session is
 /// kept and the next upload continues it.
 #[tauri::command]
 pub async fn upload_youtube(
@@ -221,6 +223,26 @@ pub async fn retry_youtube_captions(
     })
     .await
     .map_err(|e| AppError::new(format!("the subtitle upload stopped: {e}")))?
+}
+
+#[tauri::command]
+pub async fn retry_youtube_thumbnail(
+    app: tauri::AppHandle,
+    youtube: State<'_, YoutubeState>,
+    story_id: i64,
+    channel_id: String,
+) -> Result<View, AppError> {
+    let (_taken, _) = youtube.upload.take("a video is being uploaded")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let record = job::load_record(&*state.conn()?, story_id, &channel_id)?
+            .ok_or_else(|| AppError::new("this story has not been uploaded to this channel"))?;
+        let record = job::retry_thumbnail(&api(&channel_id)?, record)?;
+        job::save_record(&*state.conn()?, story_id, &channel_id, &record)?;
+        Ok(record.view())
+    })
+    .await
+    .map_err(|e| AppError::new(format!("the thumbnail upload stopped: {e}")))?
 }
 
 #[cfg(test)]

@@ -6,14 +6,18 @@ interface Props {
   uploads: readonly YoutubeChannelUpload[];
   channels: readonly YoutubeChannel[];
   busy: boolean;
-  onRetry: (channelId: string) => void;
+  onRetryCaptions: (channelId: string) => void;
+  onRetryThumbnail: (channelId: string) => void;
 }
+
+const VERIFY_URL = "https://www.youtube.com/verify";
 
 function UploadResult(props: {
   upload: YoutubeChannelUpload;
   channel: YoutubeChannel | undefined;
   busy: boolean;
-  onRetry: () => void;
+  onRetryCaptions: () => void;
+  onRetryThumbnail: () => void;
 }) {
   const { upload, channel } = props;
   const open = (url: string) => void openUrl(url);
@@ -46,8 +50,22 @@ function UploadResult(props: {
           {upload.subtitles === "pending" && (
             <p className="error">
               Субтитры не загружены. {upload.captions_error}{" "}
-              <button type="button" disabled={props.busy || !channel?.connected} onClick={props.onRetry}>
+              <button type="button" disabled={props.busy || !channel?.connected} onClick={props.onRetryCaptions}>
                 Повторить только субтитры
+              </button>
+            </p>
+          )}
+          {upload.thumbnail === "uploaded" && <p>Обложка загружена.</p>}
+          {upload.thumbnail === "pending" && (
+            <p className="error">
+              Обложка не загружена. {upload.thumbnail_error}{" "}
+              {upload.thumbnail_error?.includes(VERIFY_URL) && (
+                <button type="button" className="linklike" onClick={() => open(VERIFY_URL)}>
+                  Подтвердить канал
+                </button>
+              )}{" "}
+              <button type="button" disabled={props.busy || !channel?.connected} onClick={props.onRetryThumbnail}>
+                Повторить только обложку
               </button>
             </p>
           )}
@@ -58,14 +76,15 @@ function UploadResult(props: {
 }
 
 /** What has been uploaded from this story, channel by channel. */
-export function YoutubeUploads({ uploads, channels, busy, onRetry }: Props) {
+export function YoutubeUploads({ uploads, channels, busy, onRetryCaptions, onRetryThumbnail }: Props) {
   return uploads.map((upload) => (
     <UploadResult
       key={upload.channel_id}
       upload={upload}
       channel={channels.find((channel) => channel.id === upload.channel_id)}
       busy={busy}
-      onRetry={() => onRetry(upload.channel_id)}
+      onRetryCaptions={() => onRetryCaptions(upload.channel_id)}
+      onRetryThumbnail={() => onRetryThumbnail(upload.channel_id)}
     />
   ));
 }
