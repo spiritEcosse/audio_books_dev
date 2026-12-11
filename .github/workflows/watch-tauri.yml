@@ -110,10 +110,10 @@ jobs:
             report tauri "$found" "chore(deps): bump Tauri to $found on both sides" \
               "Tauri $found is out as the \`tauri\` crate, \`@tauri-apps/api\` and \`@tauri-apps/cli\`; the lockfile has $tauri. Dependabot ignores this minor, so bump them together in one pull request:
 
-          - in \`src-tauri\`: \`cargo update -p tauri -p tauri-build\`
-          - \`pnpm update @tauri-apps/api @tauri-apps/cli\`
+          - in \`src-tauri/Cargo.toml\` set the \`tauri\` version to \`~$found\`, then run \`cargo update -p tauri\` there
+          - \`pnpm update '@tauri-apps/api@~$found.0' '@tauri-apps/cli@~$found.0'\`
 
-          Then check that \`pnpm tauri build\` passes."
+          The \`~\` ranges keep both sides on $found, even if a newer minor is out by then. Then check that \`pnpm tauri build\` passes."
           fi
 
           opener=$(locked tauri-plugin-opener)
@@ -126,8 +126,8 @@ jobs:
             report tauri-plugin-opener "$found" "chore(deps): bump the Tauri opener plugin to $found on both sides" \
               "The opener plugin $found is out as the \`tauri-plugin-opener\` crate and \`@tauri-apps/plugin-opener\`; the lockfile has $opener. Dependabot ignores this minor, so bump them together in one pull request:
 
-          - in \`src-tauri\`: \`cargo update -p tauri-plugin-opener\`
-          - \`pnpm update @tauri-apps/plugin-opener\`
+          - in \`src-tauri/Cargo.toml\` set the \`tauri-plugin-opener\` version to \`~$found\`, then run \`cargo update -p tauri-plugin-opener\` there
+          - \`pnpm update '@tauri-apps/plugin-opener@~$found.0'\`
 
-          Then check that \`pnpm tauri build\` passes."
+          The \`~\` ranges keep both sides on $found. The plugin may require a newer Tauri: check that \`tauri\` in \`Cargo.lock\` is still on the minor of \`@tauri-apps/api\` and that \`pnpm tauri build\` passes."
           fi
