@@ -19,6 +19,7 @@ import { imagesKey } from "./thumbnailRules";
 import { VideoPanel } from "./VideoPanel";
 import { videoSrc } from "./videoSrc";
 import { YoutubePanel } from "./YoutubePanel";
+import { MusicSettings } from "./MusicSettings";
 import { YoutubeSettings } from "./YoutubeSettings";
 import { type MediaBusy, type MediaChange } from "./mediaCost";
 import "./App.css";
@@ -534,7 +535,10 @@ export default function App() {
       </Modal>
       <Modal label="Настройки" open={settingsOpen} onClose={() => setSettingsOpen(false)}>
         {settingsOpened && (
-          <YoutubeSettings visible={settingsOpen} onChange={() => setChannelsKey((key) => key + 1)} />
+          <>
+            <YoutubeSettings visible={settingsOpen} onChange={() => setChannelsKey((key) => key + 1)} />
+            <MusicSettings visible={settingsOpen} />
+          </>
         )}
       </Modal>
     </div>

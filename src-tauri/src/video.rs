@@ -1,6 +1,7 @@
 //! Video export: one clip per scene (a smooth zoom or pan over the scene image), joined with 1 s fades, the
-//! narration laid over at one loudness (see `loudness`). Each clip is rendered on its own and cached by a hash of its inputs, so editing one
-//! scene only re-renders that scene; a final ffmpeg run joins the clips and mixes the audio.
+//! narration laid over at one loudness (see `loudness`) and the chosen music under it (see `music_bed`). Each clip is
+//! rendered on its own and cached by a hash of its inputs, so editing one scene only re-renders that scene; a final
+//! ffmpeg run joins the clips and mixes the audio.
 //!
 //! Timing: a scene's slot is LEAD + narration + TAIL seconds; its clip is TRANSITION longer so it overlaps the
 //! next clip during the fade. The result is `video-4k.mp4` in the story's media folder, with
@@ -22,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::claude;
 use crate::error::AppError;
 use crate::loudness::{self, Measurement};
+use crate::music;
+use crate::music_bed;
 use crate::subtitles;
 use crate::upscale;
 
@@ -54,6 +57,9 @@ const DRAFT_PRESET: &str = "ultrafast";
 const DRAFT_CLIP_CRF: &str = "23";
 const DRAFT_CRF: &str = "28";
 const AUDIO_BITRATE: &str = "192k";
+/// Catches the rare peak where music and voice add up past full scale (about -1 dBFS); `level` is off so nothing else
+/// changes loudness.
+const MIX_LIMITER: &str = "alimiter=limit=0.891:level=false:latency=true";
 const CLIP_DIR: &str = "export";
 /// The final join renders far faster per frame than a smooth zoom clip, so it counts for less of the bar.
 const ASSEMBLY_WEIGHT: f64 = 0.4;
@@ -244,11 +250,12 @@ fn clip_args(
 }
 
 /// Joins the clips with fades and mixes each narration in at its start time, evened out by its measurement
-/// (`loudness` has one entry per narration).
+/// (`loudness` has one entry per narration). `music` is a bed already at its level and as long as the video.
 pub fn assemble_args(
     clips: &[PathBuf],
     audios: &[PathBuf],
     loudness: &[Option<Measurement>],
+    music: Option<&Path>,
     plan: &Plan,
     quality: Quality,
     output: &Path,
@@ -256,7 +263,8 @@ pub fn assemble_args(
     let (preset, crf) = quality.join_encoder();
     let count = clips.len();
     let mut args: Vec<OsString> = vec!["-y".into(), "-v".into(), "error".into()];
-    for input in clips.iter().chain(audios) {
+    let inputs = clips.iter().chain(audios).map(PathBuf::as_path);
+    for input in inputs.chain(music) {
         args.push("-i".into());
         args.push(input.into());
     }
@@ -280,11 +288,17 @@ pub fn assemble_args(
             format!("[a{index}]")
         })
         .collect();
+    let mut mixed = delayed.concat();
+    let mut limiter = String::new();
+    if music.is_some() {
+        mixed.push_str(&format!("[{}:a]", 2 * count));
+        limiter = format!("{MIX_LIMITER},");
+    }
     // After `loudnorm`, `amix` can stamp a frame with no time, which the muxer rejects; the mix is continuous, so
     // its times are counted afresh from the samples.
     graph.push(format!(
-        "{}amix=inputs={count}:normalize=0:duration=longest,asetpts=N/SR/TB[aout]",
-        delayed.concat()
+        "{mixed}amix=inputs={}:normalize=0:duration=longest,{limiter}asetpts=N/SR/TB[aout]",
+        count + usize::from(music.is_some())
     ));
     args.extend([
         "-filter_complex".into(),
@@ -466,7 +480,7 @@ pub(crate) fn log_tail(log: &str) -> String {
     log.chars().skip(skip).collect()
 }
 
-fn find_tool(name: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn find_tool(name: &str) -> Result<PathBuf, AppError> {
     claude::find_in_login_shell(name)?.ok_or_else(|| {
         AppError::new(format!(
             "{name} not found. Install ffmpeg, e.g. brew install ffmpeg"
@@ -474,7 +488,7 @@ fn find_tool(name: &str) -> Result<PathBuf, AppError> {
     })
 }
 
-fn narration_seconds(ffprobe: &Path, audio: &Path) -> Result<f64, AppError> {
+pub(crate) fn audio_seconds(ffprobe: &Path, audio: &Path) -> Result<f64, AppError> {
     let args: Vec<OsString> = [
         "-v",
         "error",
@@ -497,7 +511,7 @@ fn narration_seconds(ffprobe: &Path, audio: &Path) -> Result<f64, AppError> {
 
 /// Runs ffmpeg and reports the number of the frame it is on, as ffmpeg prints it about twice a second.
 /// Once `cancel` is set (checked on each report) ffmpeg is killed and the run ends with the cancelled error.
-fn run_ffmpeg(
+pub(crate) fn run_ffmpeg(
     ffmpeg: &Path,
     args: &[OsString],
     cancel: &AtomicBool,
@@ -569,27 +583,36 @@ fn render_atomically(
 
 /// Renders the whole story. Blocking and long: roughly 2-5 s of render per second of video for new clips.
 /// `on_progress` is called about twice a second while ffmpeg works. Setting `cancel` stops the render within about a
-/// second; finished clips stay cached, so the next export resumes from them.
+/// second; finished clips stay cached, so the next export resumes from them. `music` is prepared before the first clip,
+/// so a track that cannot be used fails the export at once.
 pub fn export(
     scenes: &[SceneSource],
     media_dir: &Path,
     quality: Quality,
+    music: Option<&music::Chosen>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<PathBuf, AppError> {
     if scenes.is_empty() {
         return Err(AppError::new("the story has no scenes to export"));
     }
+    let clip_dir = media_dir.join(CLIP_DIR);
+    music_bed::clear_leftovers(&clip_dir);
     let ffmpeg = find_tool("ffmpeg")?;
     let ffprobe = find_tool("ffprobe")?;
     let narration: Vec<f64> = scenes
         .iter()
-        .map(|scene| narration_seconds(&ffprobe, &scene.audio))
+        .map(|scene| audio_seconds(&ffprobe, &scene.audio))
         .collect::<Result<_, _>>()?;
     let plan = plan(&narration);
-    let clip_dir = media_dir.join(CLIP_DIR);
     std::fs::create_dir_all(&clip_dir)
         .map_err(|e| AppError::new(format!("cannot create {}: {e}", clip_dir.display())))?;
+    let last = scenes.len() - 1;
+    let total_secs = plan.clip_starts[last] + plan.clip_secs[last];
+    let bed = music
+        .map(|music| music_bed::prepare(&ffmpeg, &ffprobe, music, total_secs, &clip_dir, cancel))
+        .transpose()?;
+    let bed_path = bed.as_ref().map(music_bed::Bed::path);
 
     let clips: Vec<PathBuf> = scenes
         .iter()
@@ -608,8 +631,7 @@ pub fn export(
         .filter(|index| !clips[*index].is_file())
         .collect();
     let clip_frames = |index: usize| f64::from(frame_count(plan.clip_secs[index]));
-    let last = scenes.len() - 1;
-    let join_frames = f64::from(frame_count(plan.clip_starts[last] + plan.clip_secs[last]));
+    let join_frames = f64::from(frame_count(total_secs));
     let total = to_render
         .iter()
         .map(|index| clip_frames(*index))
@@ -657,7 +679,10 @@ pub fn export(
         .collect::<Result<_, _>>()?;
     render_atomically(
         &ffmpeg,
-        |out| assemble_args(&clips, &audios, &measured, &plan, quality, out),
+        |out| {
+            let music = bed_path.as_deref();
+            assemble_args(&clips, &audios, &measured, music, &plan, quality, out)
+        },
         &target,
         cancel,
         |frame| report("join", scene_count, done + frame as f64 * ASSEMBLY_WEIGHT),
@@ -762,6 +787,7 @@ mod tests {
             &clips,
             &audios,
             &[None, None, None],
+            None,
             &plan(&[10.0, 20.0, 5.0]),
             Quality::Final,
             Path::new("out.mp4"),
@@ -800,6 +826,7 @@ mod tests {
             &[PathBuf::from("c.mp4")],
             &[PathBuf::from("a.mp3")],
             &[None],
+            None,
             &plan(&[4.0]),
             Quality::Final,
             Path::new("o.mp4"),
@@ -807,6 +834,32 @@ mod tests {
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(!graph.contains("xfade"));
         assert!(args.contains(&"0:v".to_owned()));
+    }
+
+    #[test]
+    fn the_music_bed_is_mixed_in_without_turning_the_voices_down() {
+        let args = text(&assemble_args(
+            &[PathBuf::from("c0.mp4"), PathBuf::from("c1.mp4")],
+            &[PathBuf::from("a0.mp3"), PathBuf::from("a1.mp3")],
+            &[None, None],
+            Some(Path::new("bed.wav")),
+            &plan(&[10.0, 20.0]),
+            Quality::Final,
+            Path::new("out.mp4"),
+        ));
+        let inputs: Vec<&String> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-i")
+            .map(|pair| &pair[1])
+            .collect();
+        assert_eq!(inputs, ["c0.mp4", "c1.mp4", "a0.mp3", "a1.mp3", "bed.wav"]);
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.ends_with(&format!(
+                "[a0][a1][4:a]amix=inputs=3:normalize=0:duration=longest,{MIX_LIMITER},asetpts=N/SR/TB[aout]"
+            )),
+            "{graph}"
+        );
     }
 
     #[test]
@@ -972,7 +1025,15 @@ mod tests {
     #[test]
     fn export_rejects_an_empty_story() {
         let cancel = AtomicBool::new(false);
-        let err = export(&[], Path::new("/tmp"), Quality::Final, &cancel, &mut |_| {}).unwrap_err();
+        let err = export(
+            &[],
+            Path::new("/tmp"),
+            Quality::Final,
+            None,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("no scenes"));
     }
 
@@ -1031,10 +1092,12 @@ mod tests {
 
     /// The mean level in dB of a part of a file's sound.
     fn mean_volume(ffmpeg: &Path, file: &Path, start: &str, seconds: &str) -> f64 {
+        // Cut by the filter: seeking the input is not exact enough in a video.
+        let cut = format!("atrim=start={start}:duration={seconds},volumedetect");
         let output = Command::new(ffmpeg)
-            .args(["-nostdin", "-ss", start, "-t", seconds, "-i"])
+            .args(["-nostdin", "-i"])
             .arg(file)
-            .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+            .args(["-vn", "-af", &cut, "-f", "null", "-"])
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stderr);
@@ -1080,7 +1143,15 @@ mod tests {
             .map(|audio| loudness::measure(&ffmpeg, audio).unwrap())
             .collect();
         let video = dir.join("out.mp4");
-        let args = assemble_args(&clips, &audios, &measured, &plan, Quality::Final, &video);
+        let args = assemble_args(
+            &clips,
+            &audios,
+            &measured,
+            None,
+            &plan,
+            Quality::Final,
+            &video,
+        );
         run_tool(&ffmpeg, &args, "ffmpeg").unwrap();
         assert!(video.is_file());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1126,9 +1197,14 @@ mod tests {
         }
         let mut reports: Vec<Progress> = Vec::new();
         let cancel = AtomicBool::new(false);
-        let video = export(&scenes, &dir, Quality::Final, &cancel, &mut |progress| {
-            reports.push(progress)
-        })
+        let video = export(
+            &scenes,
+            &dir,
+            Quality::Final,
+            None,
+            &cancel,
+            &mut |progress| reports.push(progress),
+        )
         .unwrap();
         assert!(reports.len() > 3, "{reports:?}");
         assert!(
@@ -1193,7 +1269,7 @@ mod tests {
         let final_bytes = std::fs::read(&video).unwrap();
         std::fs::remove_file(subtitles_path(&video)).unwrap();
 
-        let draft = export(&scenes, &dir, Quality::Draft, &cancel, &mut |_| {}).unwrap();
+        let draft = export(&scenes, &dir, Quality::Draft, None, &cancel, &mut |_| {}).unwrap();
 
         assert_eq!(draft, draft_path(&dir));
         let last = args.len() - 1;
@@ -1207,6 +1283,141 @@ mod tests {
         assert!(!subtitles_path(&video).exists());
         assert_eq!(std::fs::read(&video).unwrap(), final_bytes);
         assert!(draft_is_newer(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn lavfi(ffmpeg: &Path, source: &str, output: &Path) {
+        let mut args: Vec<OsString> = ["-y", "-v", "error", "-f", "lavfi", "-i", source]
+            .map(OsString::from)
+            .into();
+        if output.extension().is_some_and(|ext| ext == "png") {
+            args.extend(["-frames:v".into(), "1".into()]);
+        }
+        args.push(output.into());
+        run_tool(ffmpeg, &args, "ffmpeg").unwrap();
+    }
+
+    /// Needs ffmpeg and ffprobe. The music is noise, whose uncorrelated rounds keep one level through an equal power
+    /// crossfade, so a hole at a seam would show.
+    #[test]
+    #[ignore]
+    fn music_plays_through_the_gaps_and_past_the_end_of_a_short_track() {
+        let ffmpeg = find_tool("ffmpeg").unwrap();
+        let ffprobe = find_tool("ffprobe").unwrap();
+        let dir = temp_dir("music");
+        let mut scenes = Vec::new();
+        for (position, seconds) in [(0_i64, 6), (1, 7)] {
+            let image = dir.join(format!("scene-{position}.png"));
+            let audio = dir.join(format!("scene-{position}.mp3"));
+            lavfi(&ffmpeg, "testsrc=size=640x360:rate=1", &image);
+            lavfi(
+                &ffmpeg,
+                &format!("sine=frequency=440:duration={seconds}"),
+                &audio,
+            );
+            scenes.push(SceneSource {
+                position,
+                image,
+                audio,
+                narration: None,
+            });
+        }
+        let total = 16.0;
+        // Four seconds of sound with a second of silence on each side: three rounds do not reach the end.
+        let track = dir.join("track.wav");
+        lavfi(
+            &ffmpeg,
+            "anoisesrc=color=pink:duration=4:sample_rate=44100:seed=7,adelay=1000:all=1,apad=pad_dur=1",
+            &track,
+        );
+        let music = |path: &Path, volume| music::Chosen {
+            path: path.to_path_buf(),
+            name: "track".to_owned(),
+            volume,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // The bed itself: full length, at the target, and no hole at any seam, also for a very short track.
+        let tiny = dir.join("tiny.mp3");
+        lavfi(&ffmpeg, "anoisesrc=color=pink:duration=1.3:seed=3", &tiny);
+        for path in [&track, &tiny] {
+            let chosen = music(path, music::Volume::Loud);
+            let bed = music_bed::prepare(&ffmpeg, &ffprobe, &chosen, total, &dir, &cancel).unwrap();
+            let length = audio_seconds(&ffprobe, &bed.path()).unwrap();
+            assert!((length - total).abs() < 0.05, "{length}");
+            let lufs = loudness::integrated(&ffmpeg, &bed.path()).unwrap().unwrap();
+            assert!((lufs - -26.0).abs() < 1.5, "{lufs}");
+            let middle = mean_volume(&ffmpeg, &bed.path(), "2.5", "10");
+            // Between the fades, in steps of a quarter of a second.
+            for step in 0..42 {
+                let start = format!("{:.2}", 2.25 + f64::from(step) * 0.25);
+                let level = mean_volume(&ffmpeg, &bed.path(), &start, "0.25");
+                assert!(
+                    (level - middle).abs() < 4.0,
+                    "{}: {level} at {start} s vs {middle}",
+                    path.display()
+                );
+            }
+            let work = bed.path().parent().unwrap().to_path_buf();
+            drop(bed);
+            assert!(!work.exists());
+        }
+
+        let leftover = dir.join(CLIP_DIR).join("music-work");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("bed.wav"), b"left by a crash").unwrap();
+        let build = |chosen: Option<&music::Chosen>| {
+            export(&scenes, &dir, Quality::Draft, chosen, &cancel, &mut |_| {}).unwrap()
+        };
+        // The gap between the voices (6.5 to 7.5 s) and a stretch of voice.
+        let levels = |video: &Path| {
+            [("6.7", "0.6"), ("2", "4")]
+                .map(|(start, secs)| mean_volume(&ffmpeg, video, start, secs))
+        };
+        let plain = levels(&build(None));
+        assert!(!leftover.exists());
+        let quiet = levels(&build(Some(&music(&track, music::Volume::Quiet))));
+        let loud_video = build(Some(&music(&track, music::Volume::Loud)));
+        let loud = levels(&loud_video);
+
+        assert!(plain[0] < -70.0, "{plain:?}");
+        assert!(quiet[0] > -50.0, "{quiet:?}");
+        assert!(
+            (loud[0] - quiet[0] - 8.0).abs() < 1.5,
+            "{loud:?} vs {quiet:?}"
+        );
+        assert!((quiet[1] - plain[1]).abs() < 0.3, "{quiet:?} vs {plain:?}");
+        assert!((loud[1] - plain[1]).abs() < 0.8, "{loud:?} vs {plain:?}");
+        // After the last voice (14.5 s) the music is still there, and fading out.
+        let end = mean_volume(&ffmpeg, &loud_video, "15", "0.5");
+        assert!(end > -60.0 && end < loud[0], "{end} vs {loud:?}");
+        let length = audio_seconds(&ffprobe, &draft_path(&dir)).unwrap();
+        assert!((length - total).abs() < 0.2, "{length}");
+        assert!(!dir.join(CLIP_DIR).join("music-work").exists());
+
+        // A broken track fails before any clip is rendered and leaves nothing behind.
+        std::fs::remove_dir_all(dir.join(CLIP_DIR)).unwrap();
+        let silent = dir.join("silent.wav");
+        lavfi(&ffmpeg, "anullsrc=duration=3", &silent);
+        let garbage = dir.join("garbage.mp3");
+        std::fs::write(&garbage, b"not audio").unwrap();
+        for path in [&silent, &garbage] {
+            let chosen = music(path, music::Volume::Quiet);
+            let error = export(
+                &scenes,
+                &dir,
+                Quality::Draft,
+                Some(&chosen),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("cannot use the music track"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_dir(dir.join(CLIP_DIR)).unwrap().count(), 0);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
