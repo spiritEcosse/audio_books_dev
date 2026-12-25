@@ -62,7 +62,7 @@ jobs:
 
   # The one status branch protection requires. `always()`: a skipped required job would count as passed.
   checks:
-    name: checks
+    name: CI gate
     needs: [verify, build]
     if: always()
     runs-on: ubuntu-latest

@@ -27,9 +27,9 @@ All changes reach `main` through a pull request. Never commit, merge or push to 
 1. A new feature requires a GitHub issue: if none exists, `gh issue create` before starting. Reference it in commits (`refs #N`) and in the PR body (`Closes #N`).
 2. Every feature and fix gets its own worktree next to the repository: `git fetch origin && git worktree add ../worktrees/<name> -b <type>/<name> origin/main` (`<type>`: feat, fix, chore, ...). A fresh worktree has no untracked files: run `pnpm install`, and for `pnpm tauri dev` copy `.env` and run `scripts/fetch-upscayl.sh`.
 3. Run `pnpm lint`, `pnpm test`, `pnpm build`, and in `src-tauri` `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` in the worktree, commit, then `git push -u origin HEAD`.
-4. `gh pr create --base main`, then `gh pr merge --auto --merge`. GitHub merges once the `checks` job (`.github/workflows/ci.yml`: the jobs of `checks.yml` including a dependency audit, then a macOS app build uploaded as an artifact) passes and deletes the remote branch.
+4. `gh pr create --base main`, then `gh pr merge --auto --squash`. `main` takes squash merges only, with linear history and signed commits. GitHub merges once the `CI gate` job (`.github/workflows/ci.yml`: the jobs of `checks.yml` including a dependency audit, then a macOS app build uploaded as an artifact) passes and deletes the remote branch.
 5. Watch with `gh pr checks --watch`. If a check fails, fix it in the same worktree and push again; never bypass the check.
-6. Only after `gh pr view --json state` reports `MERGED`: from the main checkout run `git pull --ff-only` on `main`, `git worktree remove ../worktrees/<name>` and `git branch -d <type>/<name>`. If the worktree has uncommitted files, ask instead of forcing removal.
+6. Only after `gh pr view --json state` reports `MERGED`: from the main checkout run `git pull --ff-only` on `main`, `git worktree remove ../worktrees/<name>` and `git branch -D <type>/<name>` (after a squash `-d` sees the branch as unmerged). If the worktree has uncommitted files, ask instead of forcing removal.
 
 Dependabot ignores Tauri minor updates (a crate and its npm package must share one); `.github/workflows/watch-tauri.yml` checks weekly and opens an issue per new minor that is out on both sides, to bump them in one PR.
 
